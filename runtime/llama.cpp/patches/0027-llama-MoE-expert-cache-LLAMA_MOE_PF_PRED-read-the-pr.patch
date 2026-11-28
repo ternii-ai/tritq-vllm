@@ -1,0 +1,193 @@
+From a72bdfba4adfd2dfc16bbe4b320d75a7b569563c Mon Sep 17 00:00:00 2001
+From: Wai Chung <351198037+ternii-ai@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 17:24:39 +0000
+Subject: [PATCH 27/27] llama: MoE expert cache: LLAMA_MOE_PF_PRED - read the
+ predicted experts of the next layer ahead during prompt ubatches below PF_ALL
+
+---
+ src/llama-moe-cache.cpp | 67 +++++++++++++++++++++++++++++++++++++++++
+ src/llama-moe-cache.h   |  3 ++
+ src/models/qwen4exp.cpp | 24 +++++++++++++--
+ 3 files changed, 92 insertions(+), 2 deletions(-)
+
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 2f1eb24be..f1666c79b 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -421,6 +421,7 @@ struct llama_moe_cache::impl {
+         int64_t n_dst;
+         uint64_t v_done;
+         uint64_t v_go;
++        const ggml_tensor * pred_next = nullptr; // (LLAMA_MOE_PF_PRED) the I32 [k, n_tokens] prediction of layer il + 1 of this graph
+     };
+     std::thread resolver;
+     std::mutex a_mtx;
+@@ -439,6 +440,14 @@ struct llama_moe_cache::impl {
+     int32_t inflight_il = -1;        // the last resolved layer (the GPU may be running its experts) and its selected experts
+     std::vector<uint8_t> inflight_sel;
+     size_t pf_guard = 0;             // read-aheads stopped because the next victim was such an expert
++    long pf_pred_min = 0; // LLAMA_MOE_PF_PRED (tokens > 1, 0 = off): read the union of the predicted experts of a multi-token ubatch
++    int32_t pf_pred_k = 8; // LLAMA_MOE_PF_PRED_K: predicted experts per token
++    std::vector<uint32_t> pf_mark; // [n_expert] scratch for the union
++    std::vector<uint8_t> pf_st;     // [n_expert] scratch for the stats
++    uint32_t pf_mark_gen = 0;
++    struct pf_batch_stats {
++        size_t n = 0, reads = 0, used = 0, need = 0;
++    } pfb; // multi-token ubatches: prefetch reads, of them in the layer's selection, misses the layer would have had, guard stops
+     int32_t pred_k_ = 0;
+     std::vector<ggml_tensor *> pred_t;              // [il] tensor predicting layer il
+     std::vector<std::vector<int32_t>> pred_ids;     // [il] predicted experts, read after "done" of layer il - 1
+@@ -488,6 +497,9 @@ struct llama_moe_cache::impl {
+         // prefetch is on by default (it only acts with the SSD async cache, see pred_k()); 6 experts measured best on a 16 GB MacBook Air
+         pred_mode = (int) moe_env_long("LLAMA_MOE_PRED", 2);
+         pf_all_min = moe_env_long("LLAMA_MOE_PF_ALL", 0);
++        pf_pred_min = moe_env_long("LLAMA_MOE_PF_PRED", 0);
++        pf_pred_k   = (int32_t) moe_env_long("LLAMA_MOE_PF_PRED_K", 8);
++        pf_mark.assign(model.hparams.n_expert, 0);
+         inflight_sel.assign(model.hparams.n_expert, 0);
+         pred_k_   = pred_mode > 0 ? (int32_t) moe_env_long("LLAMA_MOE_PRED_K", 6) : 0;
+         pred_t.assign(model.layers.size(), nullptr);
+@@ -1070,8 +1082,31 @@ struct llama_moe_cache::impl {
+             if (j.v_go != 0) {
+                 fn_host_signal(j.v_go);
+             }
++            const bool batch_pred = pf_pred_min > 0 && j.n_ids > n_expert_used && j.n_ids >= (int64_t) pf_pred_min*n_expert_used &&
++                il_next < (int32_t) layers.size() && layers[il_next].ig >= 0 && j.pred_next != nullptr && j.pred_next->type == GGML_TYPE_I32 &&
++                j.pred_next->data != nullptr && ggml_is_contiguous(j.pred_next) && j.pred_next->ne[1]*n_expert_used <= j.n_ids &&
++                groups[layers[il_next].ig].n_slots >= 3*(int32_t) groups[layers[il_next].ig].lru.n_expert;
++            const bool all_qual = pf_all_min > 0 && j.n_ids >= (int64_t) pf_all_min*n_expert_used;
+             if (use_pred && pred_mode >= 2) {
+                 prefetch(il_next);
++            } else if (batch_pred && !all_qual) {
++                // (tq expert cache) LLAMA_MOE_PF_PRED: the union of the predicted experts of all tokens of the ubatch
++                const int32_t * pp = (const int32_t *) j.pred_next->data;
++                const int64_t np = ggml_nelements(j.pred_next);
++                const int32_t nx = groups[layers[il_next].ig].lru.n_expert;
++                if (++pf_mark_gen == 0) { std::fill(pf_mark.begin(), pf_mark.end(), 0); pf_mark_gen = 1; }
++                auto & pi = pred_ids[il_next];
++                pi.clear();
++                for (int64_t i = 0; i < np; ++i) {
++                    const int32_t e = pp[i];
++                    if (e >= 0 && e < nx && pf_mark[e] != pf_mark_gen) {
++                        pf_mark[e] = pf_mark_gen;
++                        pi.push_back(e);
++                    }
++                }
++                std::sort(pi.begin(), pi.end());
++                pred_gen[il_next] = (uint64_t) -1;
++                prefetch(il_next);
+             } else if (pf_all_min > 0 && j.n_ids >= (int64_t) pf_all_min*n_expert_used && il_next < (int32_t) layers.size() && layers[il_next].ig >= 0 &&
+                        groups[layers[il_next].ig].n_slots >= 3*(int32_t) groups[layers[il_next].ig].lru.n_expert) {
+                 // (tq expert cache) LLAMA_MOE_PF_ALL=N: a ubatch of at least N tokens selects most experts of every layer (prefill), so read
+@@ -1128,6 +1163,7 @@ struct llama_moe_cache::impl {
+                 pred_k_, pred_mode, pst.n_layers, pst.actual, pst.overlap, pst.misses, pst.covered, pst.pf_reads, pst.pf_used, pst.pf_wait_ns/1e6);
+         }
+         fprintf(stats_fp, "\n# pf_guard %zu", pf_guard);
++        fprintf(stats_fp, "\n# pfbatch layers %zu reads %zu used %zu need %zu", pfb.n, pfb.reads, pfb.used, pfb.need);
+         fprintf(stats_fp, "\n# totals small hits %zu misses %zu bytes %zu | large hits %zu misses %zu bytes %zu\n",
+                 stats_small.hits, stats_small.misses, stats_small.bytes, stats_large.hits, stats_large.misses, stats_large.bytes);
+         }
+@@ -1259,6 +1295,7 @@ struct llama_moe_cache::impl {
+             j.n_ids  = ggml_nelements(sel);
+             j.dst    = (int32_t *) dst->data;
+             j.n_dst  = ggml_nelements(dst);
++            j.pred_next = il + 1 < (int32_t) pred_t.size() ? pred_t[il + 1] : nullptr;
+             if (inbuf) {
+                 fn_mark(backend, &j.v_done, &j.v_go);
+             } else {
+@@ -1420,6 +1457,28 @@ struct llama_moe_cache::impl {
+                 pst.pf_used += was_pf;
+             }
+         }
++        if (pf_layer == il && ids.size() > (size_t) n_expert_used) {
++            // multi-token ubatch: prefetched experts that the layer selected (used), and the misses it would have had without it (need)
++            const int32_t * slots = g.lru.slot_map[il];
++            pf_st.assign(g.lru.n_expert, 0);
++            for (int32_t e : pf_set) {
++                pf_st[e] = 1;
++            }
++            pfb.n++;
++            pfb.reads += pf_set.size();
++            for (int32_t e : ids) {
++                if (pf_st[e] == 2) {
++                    continue;
++                }
++                if (pf_st[e] == 1) {
++                    pfb.used++;
++                    pfb.need++;
++                } else if (slots[e] < 0) {
++                    pfb.need++;
++                }
++                pf_st[e] = 2;
++            }
++        }
+         if (pf_layer == il) {
+             pf_layer = -1;
+         }
+@@ -1599,6 +1658,14 @@ ggml_tensor * llama_moe_cache::pred_b(int32_t il) const {
+     return il >= 0 && il < (int32_t) pimpl->pw_b.size() ? pimpl->pw_b[il] : nullptr;
+ }
+ 
++int32_t llama_moe_cache::pred_k_batch(int64_t n_tokens) const {
++    // not when LLAMA_MOE_PF_ALL reads the whole next layer for this ubatch anyway (no predictor work on the GPU then)
++    if (pimpl->pf_all_min > 0 && n_tokens >= pimpl->pf_all_min) {
++        return 0;
++    }
++    return pimpl->async && pimpl->ssd && pimpl->pf_pred_min > 0 && n_tokens > 1 && n_tokens >= pimpl->pf_pred_min ? pimpl->pf_pred_k : 0;
++}
++
+ int32_t llama_moe_cache::pred_k() const {
+     return pimpl->async && pimpl->ssd ? pimpl->pred_k_ : 0;
+ }
+diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
+index c1c542599..c23557762 100644
+--- a/src/llama-moe-cache.h
++++ b/src/llama-moe-cache.h
+@@ -47,6 +47,9 @@ public:
+     // in the split that selects the experts of layer il - 1); nullptr clears it
+     void set_pred(int32_t il, ggml_tensor * pred) const;
+     int32_t pred_k() const; // 0 if prediction is off
++    // (tq expert cache) LLAMA_MOE_PF_PRED=N: for ubatches of n_tokens >= N (> 1) the graph registers the top-k predicted experts of every
++    // token of layer il (I32 [k, n_tokens]); the cache reads their union ahead. Returns k, 0 if off for this ubatch size
++    int32_t pred_k_batch(int64_t n_tokens) const;
+     // (tq expert cache) LLAMA_MOE_PRED_W=file: learned predictor (linear map from the layer il - 1 FFN input to the layer il router logits);
+     // weight [n_embd, n_expert] F16 and bias [n_expert] F32 on the device, nullptr if none for this layer (the graph then uses the router)
+     ggml_tensor * pred_w(int32_t il) const;
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 3328b866b..bfccb5942 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -492,8 +492,28 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
+         // (tq expert cache) LLAMA_MOE_PRED: predict the experts of layer il + 1 with its router on the FFN input of layer il, in the split
+         // that selects the experts of layer il, so the cache can read them while the GPU runs on
+         if (moe_cache != nullptr && il + 1 < n_layer) {
+-            const int32_t k = n_tokens == 1 ? moe_cache->pred_k() : 0;
+-            if (k > 0 && model.layers[il + 1].ffn_gate_inp != nullptr) {
++            const int32_t k  = n_tokens == 1 ? moe_cache->pred_k() : 0;
++            const int32_t kb = n_tokens  > 1 ? moe_cache->pred_k_batch(n_tokens) : 0;
++            if (kb > 0 && model.layers[il + 1].ffn_gate_inp != nullptr) {
++                // (tq expert cache) LLAMA_MOE_PF_PRED: the top-kb predicted experts of every token of the ubatch (only which experts
++                // are read ahead changes, never the computed result)
++                // at most LLAMA_MOE_PF_PRED_MAXT (256) evenly spaced tokens: the logits of every token of a 2,048-token ubatch for every layer
++                // grew the compute buffer by ~350 MiB
++                static const int64_t maxt = getenv("LLAMA_MOE_PF_PRED_MAXT") ? atoll(getenv("LLAMA_MOE_PF_PRED_MAXT")) : 256;
++                ggml_tensor * cs = cur;
++                if (maxt > 0 && n_tokens > maxt) {
++                    const int64_t st = (n_tokens + maxt - 1) / maxt;
++                    cs = ggml_cont(ctx0, ggml_view_2d(ctx0, cur, cur->ne[0], (n_tokens + st - 1) / st, cur->nb[1]*st, 0));
++                }
++                ggml_tensor * pw = moe_cache->pred_w(il + 1);
++                ggml_tensor * pl = pw != nullptr ? ggml_add(ctx0, ggml_mul_mat(ctx0, pw, cs), moe_cache->pred_b(il + 1))
++                                                 : build_lora_mm(model.layers[il + 1].ffn_gate_inp, cs);
++                ggml_tensor * pt = ggml_top_k(ctx0, pl, kb); // I32 [kb, n sampled tokens]
++                cb(pt, "moe_pred_topk", il + 1);
++                ggml_set_output(pt);
++                ggml_build_forward_expand(gf, pt);
++                moe_cache->set_pred(il + 1, pt);
++            } else if (k > 0 && model.layers[il + 1].ffn_gate_inp != nullptr) {
+                 // the router logits of layer il + 1 (F32, n_expert): the cache picks the experts to read
+                 // LLAMA_MOE_PRED_W: a learned map in place of the router of layer il + 1 (changes only which experts are read ahead)
+                 ggml_tensor * pw = moe_cache->pred_w(il + 1);
+-- 
+2.54.0 (Apple Git-157)
+
