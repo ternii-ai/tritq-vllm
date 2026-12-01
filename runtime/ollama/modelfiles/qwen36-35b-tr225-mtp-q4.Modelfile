@@ -1,0 +1,6 @@
+# Qwen3.6-35B-A3B TR2.25-G + MTP drafting with the Q4_K head, 1 draft token (DGX Spark).
+# Needs Qwen3.6-35B-A3B-TR2.25-G-MTP-Q4_K_M.gguf from the same Hugging Face repo, next to the model.
+FROM ./Qwen3.6-35B-A3B-TR2.25-G.gguf
+DRAFT ./Qwen3.6-35B-A3B-TR2.25-G-MTP-Q4_K_M.gguf
+PARAMETER draft_num_predict 1
+PARAMETER num_ctx 4096

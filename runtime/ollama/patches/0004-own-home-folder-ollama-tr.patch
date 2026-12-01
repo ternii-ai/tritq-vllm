@@ -1,0 +1,470 @@
+diff --git a/auth/auth.go b/auth/auth.go
+index f820964e7..f0dbabe03 100644
+--- a/auth/auth.go
++++ b/auth/auth.go
+@@ -24,7 +24,7 @@ func GetPublicKey() (string, error) {
+ 		return "", err
+ 	}
+ 
+-	keyPath := filepath.Join(home, ".ollama", defaultPrivateKey)
++	keyPath := filepath.Join(home, ".ollama-tr", defaultPrivateKey)
+ 	privateKeyFile, err := os.ReadFile(keyPath)
+ 	if err != nil {
+ 		slog.Info(fmt.Sprintf("Failed to load private key: %v", err))
+@@ -56,7 +56,7 @@ func Sign(ctx context.Context, bts []byte) (string, error) {
+ 		return "", err
+ 	}
+ 
+-	keyPath := filepath.Join(home, ".ollama", defaultPrivateKey)
++	keyPath := filepath.Join(home, ".ollama-tr", defaultPrivateKey)
+ 	privateKeyFile, err := os.ReadFile(keyPath)
+ 	if err != nil {
+ 		slog.Info(fmt.Sprintf("Failed to load private key: %v", err))
+diff --git a/cmd/cmd.go b/cmd/cmd.go
+index 14fa855f1..409378562 100644
+--- a/cmd/cmd.go
++++ b/cmd/cmd.go
+@@ -2295,8 +2295,8 @@ func initializeKeypair() error {
+ 		return err
+ 	}
+ 
+-	privKeyPath := filepath.Join(home, ".ollama", "id_ed25519")
+-	pubKeyPath := filepath.Join(home, ".ollama", "id_ed25519.pub")
++	privKeyPath := filepath.Join(home, ".ollama-tr", "id_ed25519")
++	pubKeyPath := filepath.Join(home, ".ollama-tr", "id_ed25519.pub")
+ 
+ 	_, err = os.Stat(privKeyPath)
+ 	if os.IsNotExist(err) {
+diff --git a/cmd/config/config.go b/cmd/config/config.go
+index 44b0e5042..7da79b81c 100644
+--- a/cmd/config/config.go
++++ b/cmd/config/config.go
+@@ -85,7 +85,7 @@ func configPath() (string, error) {
+ 	if err != nil {
+ 		return "", err
+ 	}
+-	return filepath.Join(home, ".ollama", "config.json"), nil
++	return filepath.Join(home, ".ollama-tr", "config.json"), nil
+ }
+ 
+ func legacyConfigPath() (string, error) {
+@@ -93,7 +93,7 @@ func legacyConfigPath() (string, error) {
+ 	if err != nil {
+ 		return "", err
+ 	}
+-	return filepath.Join(home, ".ollama", "config", "config.json"), nil
++	return filepath.Join(home, ".ollama-tr", "config", "config.json"), nil
+ }
+ 
+ // migrateConfig moves the config from the legacy path to ~/.ollama/config.json
+diff --git a/cmd/config/config_cloud_test.go b/cmd/config/config_cloud_test.go
+index bd917bde8..181cc19c3 100644
+--- a/cmd/config/config_cloud_test.go
++++ b/cmd/config/config_cloud_test.go
+@@ -389,7 +389,7 @@ func TestConfigFile_PreservesUnknownFields(t *testing.T) {
+ 	setTestHome(t, tmpDir)
+ 
+ 	// Write config with extra fields
+-	configPath := filepath.Join(tmpDir, ".ollama", "config.json")
++	configPath := filepath.Join(tmpDir, ".ollama-tr", "config.json")
+ 	os.MkdirAll(filepath.Dir(configPath), 0o755)
+ 
+ 	// Note: Our config struct only has Integrations, so top-level unknown fields
+diff --git a/cmd/config/config_test.go b/cmd/config/config_test.go
+index ca8adc744..0e4863774 100644
+--- a/cmd/config/config_test.go
++++ b/cmd/config/config_test.go
+@@ -266,7 +266,7 @@ func TestLoadIntegration_CorruptedJSON(t *testing.T) {
+ 	tmpDir := t.TempDir()
+ 	setTestHome(t, tmpDir)
+ 
+-	dir := filepath.Join(tmpDir, ".ollama")
++	dir := filepath.Join(tmpDir, ".ollama-tr")
+ 	os.MkdirAll(dir, 0o755)
+ 	os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{corrupted json`), 0o644)
+ 
+@@ -393,7 +393,7 @@ func TestConfigPath(t *testing.T) {
+ 		t.Fatal(err)
+ 	}
+ 
+-	expected := filepath.Join(tmpDir, ".ollama", "config.json")
++	expected := filepath.Join(tmpDir, ".ollama-tr", "config.json")
+ 	if path != expected {
+ 		t.Errorf("expected %s, got %s", expected, path)
+ 	}
+@@ -453,7 +453,7 @@ func TestMigrateConfig(t *testing.T) {
+ 		tmpDir := t.TempDir()
+ 		setTestHome(t, tmpDir)
+ 
+-		legacyDir := filepath.Join(tmpDir, ".ollama", "config")
++		legacyDir := filepath.Join(tmpDir, ".ollama-tr", "config")
+ 		os.MkdirAll(legacyDir, 0o755)
+ 		data := []byte(`{"integrations":{"claude":{"models":["llama3.2"]}}}`)
+ 		os.WriteFile(filepath.Join(legacyDir, "config.json"), data, 0o644)
+@@ -501,7 +501,7 @@ func TestMigrateConfig(t *testing.T) {
+ 		tmpDir := t.TempDir()
+ 		setTestHome(t, tmpDir)
+ 
+-		legacyDir := filepath.Join(tmpDir, ".ollama", "config")
++		legacyDir := filepath.Join(tmpDir, ".ollama-tr", "config")
+ 		os.MkdirAll(legacyDir, 0o755)
+ 		os.WriteFile(filepath.Join(legacyDir, "config.json"), []byte(`{corrupt`), 0o644)
+ 
+@@ -522,11 +522,11 @@ func TestMigrateConfig(t *testing.T) {
+ 		tmpDir := t.TempDir()
+ 		setTestHome(t, tmpDir)
+ 
+-		legacyDir := filepath.Join(tmpDir, ".ollama", "config")
++		legacyDir := filepath.Join(tmpDir, ".ollama-tr", "config")
+ 		os.MkdirAll(legacyDir, 0o755)
+ 		os.WriteFile(filepath.Join(legacyDir, "config.json"), []byte(`{"integrations":{"old":{"models":["old-model"]}}}`), 0o644)
+ 
+-		newDir := filepath.Join(tmpDir, ".ollama")
++		newDir := filepath.Join(tmpDir, ".ollama-tr")
+ 		os.WriteFile(filepath.Join(newDir, "config.json"), []byte(`{"integrations":{"new":{"models":["new-model"]}}}`), 0o644)
+ 
+ 		cfg, err := load()
+@@ -545,7 +545,7 @@ func TestMigrateConfig(t *testing.T) {
+ 		tmpDir := t.TempDir()
+ 		setTestHome(t, tmpDir)
+ 
+-		legacyDir := filepath.Join(tmpDir, ".ollama", "config")
++		legacyDir := filepath.Join(tmpDir, ".ollama-tr", "config")
+ 		os.MkdirAll(legacyDir, 0o755)
+ 		os.WriteFile(filepath.Join(legacyDir, "config.json"), []byte(`{"integrations":{}}`), 0o644)
+ 
+@@ -566,7 +566,7 @@ func TestMigrateConfig(t *testing.T) {
+ 		tmpDir := t.TempDir()
+ 		setTestHome(t, tmpDir)
+ 
+-		legacyDir := filepath.Join(tmpDir, ".ollama", "config")
++		legacyDir := filepath.Join(tmpDir, ".ollama-tr", "config")
+ 		os.MkdirAll(legacyDir, 0o755)
+ 		os.WriteFile(filepath.Join(legacyDir, "config.json"), []byte(`{"integrations":{}}`), 0o644)
+ 		os.WriteFile(filepath.Join(legacyDir, "other-file.txt"), []byte("keep me"), 0o644)
+@@ -587,7 +587,7 @@ func TestMigrateConfig(t *testing.T) {
+ 		tmpDir := t.TempDir()
+ 		setTestHome(t, tmpDir)
+ 
+-		legacyDir := filepath.Join(tmpDir, ".ollama", "config")
++		legacyDir := filepath.Join(tmpDir, ".ollama-tr", "config")
+ 		os.MkdirAll(legacyDir, 0o755)
+ 		os.WriteFile(filepath.Join(legacyDir, "config.json"), []byte(`{"integrations":{"claude":{"models":["llama3.2"]}}}`), 0o644)
+ 
+@@ -596,7 +596,7 @@ func TestMigrateConfig(t *testing.T) {
+ 			t.Fatal(err)
+ 		}
+ 
+-		newPath := filepath.Join(tmpDir, ".ollama", "config.json")
++		newPath := filepath.Join(tmpDir, ".ollama-tr", "config.json")
+ 		if _, err := os.Stat(newPath); os.IsNotExist(err) {
+ 			t.Error("save should write to new path")
+ 		}
+@@ -611,7 +611,7 @@ func TestMigrateConfig(t *testing.T) {
+ 		tmpDir := t.TempDir()
+ 		setTestHome(t, tmpDir)
+ 
+-		legacyDir := filepath.Join(tmpDir, ".ollama", "config")
++		legacyDir := filepath.Join(tmpDir, ".ollama-tr", "config")
+ 		os.MkdirAll(legacyDir, 0o755)
+ 		os.WriteFile(filepath.Join(legacyDir, "config.json"), []byte(`{"integrations":{"claude":{"models":["llama3.2"]}}}`), 0o644)
+ 
+diff --git a/cmd/internal/fileutil/files.go b/cmd/internal/fileutil/files.go
+index 9e03c820c..9f2ac6f5e 100644
+--- a/cmd/internal/fileutil/files.go
++++ b/cmd/internal/fileutil/files.go
+@@ -46,7 +46,7 @@ func copyFile(src, dst string) error {
+ // BackupDir returns the shared backup root used before overwriting files.
+ func BackupDir() string {
+ 	if home, err := os.UserHomeDir(); err == nil && home != "" {
+-		return filepath.Join(home, ".ollama", "backup")
++		return filepath.Join(home, ".ollama-tr", "backup")
+ 	}
+ 	return filepath.Join(os.TempDir(), "ollama-backup")
+ }
+diff --git a/cmd/internal/fileutil/files_test.go b/cmd/internal/fileutil/files_test.go
+index 0c1108a8b..338c21f42 100644
+--- a/cmd/internal/fileutil/files_test.go
++++ b/cmd/internal/fileutil/files_test.go
+@@ -52,7 +52,7 @@ func TestWriteWithBackup(t *testing.T) {
+ 		t.Setenv("HOME", home)
+ 		t.Setenv("USERPROFILE", home)
+ 
+-		want := filepath.Join(home, ".ollama", "backup")
++		want := filepath.Join(home, ".ollama-tr", "backup")
+ 		if got := BackupDir(); got != want {
+ 			t.Fatalf("BackupDir() = %q, want %q", got, want)
+ 		}
+diff --git a/cmd/launch/claude_desktop_test.go b/cmd/launch/claude_desktop_test.go
+index 274fa124d..26652e950 100644
+--- a/cmd/launch/claude_desktop_test.go
++++ b/cmd/launch/claude_desktop_test.go
+@@ -499,7 +499,7 @@ func TestClaudeDesktopConfigurePreservesProfileWhenAutoModePreferenceIsUnreadabl
+ 	if err := os.WriteFile(paths.profile, original, 0o644); err != nil {
+ 		t.Fatal(err)
+ 	}
+-	configPath := filepath.Join(tmpDir, ".ollama", "config.json")
++	configPath := filepath.Join(tmpDir, ".ollama-tr", "config.json")
+ 	if err := os.MkdirAll(filepath.Dir(configPath), 0o755); err != nil {
+ 		t.Fatal(err)
+ 	}
+@@ -1429,7 +1429,7 @@ func TestClaudeDesktopSetInstalledFromDesktopDoesNotOpenStoppedAppWhenDisabled(t
+ 		func() error { t.Fatal("stopped Claude should not be quit"); return nil },
+ 		func() error { t.Fatal("disabling should not open stopped Claude"); return nil },
+ 	)
+-	configPath := filepath.Join(tmpDir, ".ollama", "config.json")
++	configPath := filepath.Join(tmpDir, ".ollama-tr", "config.json")
+ 	if err := os.MkdirAll(filepath.Dir(configPath), 0o755); err != nil {
+ 		t.Fatal(err)
+ 	}
+diff --git a/cmd/launch/codex_app.go b/cmd/launch/codex_app.go
+index 857f67010..9b66fdfad 100644
+--- a/cmd/launch/codex_app.go
++++ b/cmd/launch/codex_app.go
+@@ -1029,7 +1029,7 @@ func codexAppOllamaProfileRoot() (string, error) {
+ 	if err != nil {
+ 		return "", err
+ 	}
+-	return filepath.Join(home, ".ollama", codexAppOllamaProfileDirName), nil
++	return filepath.Join(home, ".ollama-tr", codexAppOllamaProfileDirName), nil
+ }
+ 
+ func codexAppOllamaProfileUserDataDir() (string, error) {
+@@ -2818,5 +2818,5 @@ func codexAppRestoreStatePath() string {
+ 	if err != nil {
+ 		return filepath.Join(os.TempDir(), "ollama-codex-app-restore.json")
+ 	}
+-	return filepath.Join(home, ".ollama", "launch", "codex-app-restore.json")
++	return filepath.Join(home, ".ollama-tr", "launch", "codex-app-restore.json")
+ }
+diff --git a/cmd/launch/codex_app_profile.go b/cmd/launch/codex_app_profile.go
+index 364c01f8e..eee80e546 100644
+--- a/cmd/launch/codex_app_profile.go
++++ b/cmd/launch/codex_app_profile.go
+@@ -83,7 +83,7 @@ func codexAppRegularProfileSessionStartPath() (string, error) {
+ 	if err != nil {
+ 		return "", err
+ 	}
+-	return filepath.Join(home, ".ollama", "launch", "chatgpt-session-start"), nil
++	return filepath.Join(home, ".ollama-tr", "launch", "chatgpt-session-start"), nil
+ }
+ 
+ func codexAppRegularProfileRoutingModels(configPath string) map[string]struct{} {
+diff --git a/cmd/launch/command_test.go b/cmd/launch/command_test.go
+index 50329da9c..5cd5d295a 100644
+--- a/cmd/launch/command_test.go
++++ b/cmd/launch/command_test.go
+@@ -409,7 +409,7 @@ func TestLaunchCmdChatGPT(t *testing.T) {
+ 					t.Fatalf("client files changed: entries=%v err=%v", entries, err)
+ 				}
+ 				if !restoring {
+-					if _, err := os.Stat(filepath.Join(home, ".ollama")); !os.IsNotExist(err) {
++					if _, err := os.Stat(filepath.Join(home, ".ollama-tr")); !os.IsNotExist(err) {
+ 						t.Fatalf("created launcher or restore state before router check: %v", err)
+ 					}
+ 				}
+diff --git a/cmd/launch/deepseek_harness.go b/cmd/launch/deepseek_harness.go
+index 813b935e7..229115a9e 100644
+--- a/cmd/launch/deepseek_harness.go
++++ b/cmd/launch/deepseek_harness.go
+@@ -528,7 +528,7 @@ func deepSeekHarnessConfigDir() (string, error) {
+ 	if err != nil {
+ 		return "", err
+ 	}
+-	return filepath.Join(home, ".ollama", "launch", "dsh"), nil
++	return filepath.Join(home, ".ollama-tr", "launch", "dsh"), nil
+ }
+ 
+ func deepSeekHarnessSettingsPath() (string, error) {
+diff --git a/cmd/launch/muse.go b/cmd/launch/muse.go
+index d9a7deaef..05cabcc4f 100644
+--- a/cmd/launch/muse.go
++++ b/cmd/launch/muse.go
+@@ -215,7 +215,7 @@ func museConfigHome() (string, error) {
+ 	if err != nil {
+ 		return "", err
+ 	}
+-	return filepath.Join(home, ".ollama", "launch", "muse-config"), nil
++	return filepath.Join(home, ".ollama-tr", "launch", "muse-config"), nil
+ }
+ 
+ func museSettingsPath() (string, error) {
+diff --git a/cmd/launch/openclaw_test.go b/cmd/launch/openclaw_test.go
+index f0ce517b3..3b9dc9a3f 100644
+--- a/cmd/launch/openclaw_test.go
++++ b/cmd/launch/openclaw_test.go
+@@ -2408,7 +2408,7 @@ func TestIntegrationOnboarded(t *testing.T) {
+ 	t.Run("returns true after integrationOnboarded", func(t *testing.T) {
+ 		tmpDir := t.TempDir()
+ 		setTestHome(t, tmpDir)
+-		os.MkdirAll(filepath.Join(tmpDir, ".ollama"), 0o755)
++		os.MkdirAll(filepath.Join(tmpDir, ".ollama-tr"), 0o755)
+ 
+ 		if err := integrationOnboarded("openclaw"); err != nil {
+ 			t.Fatal(err)
+@@ -2422,7 +2422,7 @@ func TestIntegrationOnboarded(t *testing.T) {
+ 	t.Run("is case insensitive", func(t *testing.T) {
+ 		tmpDir := t.TempDir()
+ 		setTestHome(t, tmpDir)
+-		os.MkdirAll(filepath.Join(tmpDir, ".ollama"), 0o755)
++		os.MkdirAll(filepath.Join(tmpDir, ".ollama-tr"), 0o755)
+ 
+ 		if err := integrationOnboarded("OpenClaw"); err != nil {
+ 			t.Fatal(err)
+@@ -2436,7 +2436,7 @@ func TestIntegrationOnboarded(t *testing.T) {
+ 	t.Run("preserves existing integration data", func(t *testing.T) {
+ 		tmpDir := t.TempDir()
+ 		setTestHome(t, tmpDir)
+-		os.MkdirAll(filepath.Join(tmpDir, ".ollama"), 0o755)
++		os.MkdirAll(filepath.Join(tmpDir, ".ollama-tr"), 0o755)
+ 
+ 		if err := SaveIntegration("openclaw", []string{"llama3.2", "mistral"}); err != nil {
+ 			t.Fatal(err)
+diff --git a/cmd/launch/pi_catalog_test.go b/cmd/launch/pi_catalog_test.go
+index 766f1306a..e31b9d053 100644
+--- a/cmd/launch/pi_catalog_test.go
++++ b/cmd/launch/pi_catalog_test.go
+@@ -667,7 +667,7 @@ func TestPiCatalogInventoryErrorPreservesConfig(t *testing.T) {
+ 				t.Fatal(err)
+ 			}
+ 			if corrupt {
+-				if err := os.WriteFile(filepath.Join(home, ".ollama", "config.json"), []byte("{invalid"), 0o644); err != nil {
++				if err := os.WriteFile(filepath.Join(home, ".ollama-tr", "config.json"), []byte("{invalid"), 0o644); err != nil {
+ 					t.Fatal(err)
+ 				}
+ 			}
+@@ -718,7 +718,7 @@ func TestPiCatalogInventoryErrorPreservesConfig(t *testing.T) {
+ 				}
+ 			}
+ 			if corrupt {
+-				data, err := os.ReadFile(filepath.Join(home, ".ollama", "config.json"))
++				data, err := os.ReadFile(filepath.Join(home, ".ollama-tr", "config.json"))
+ 				if err != nil || string(data) != "{invalid" || selected {
+ 					t.Fatalf("invalid config changed or picker opened: %s, %v, selected=%t", data, err, selected)
+ 				}
+diff --git a/cmd/launch/pi_launch_selection_test.go b/cmd/launch/pi_launch_selection_test.go
+index a2156c943..abaec87e5 100644
+--- a/cmd/launch/pi_launch_selection_test.go
++++ b/cmd/launch/pi_launch_selection_test.go
+@@ -71,7 +71,7 @@ func TestLaunchCmdPiPickerPolicy(t *testing.T) {
+ 				}
+ 			}
+ 			if tc.corruptConfig {
+-				if err := os.WriteFile(filepath.Join(home, ".ollama", "config.json"), []byte("{invalid"), 0o644); err != nil {
++				if err := os.WriteFile(filepath.Join(home, ".ollama-tr", "config.json"), []byte("{invalid"), 0o644); err != nil {
+ 					t.Fatal(err)
+ 				}
+ 			}
+@@ -167,7 +167,7 @@ func TestLaunchCmdPiPickerPolicy(t *testing.T) {
+ 			}
+ 			saved, err := config.LoadIntegration("pi")
+ 			if tc.corruptConfig {
+-				data, readErr := os.ReadFile(filepath.Join(home, ".ollama", "config.json"))
++				data, readErr := os.ReadFile(filepath.Join(home, ".ollama-tr", "config.json"))
+ 				if readErr != nil || string(data) != "{invalid" {
+ 					t.Fatalf("unused malformed config changed: %s, %v", data, readErr)
+ 				}
+diff --git a/envconfig/config.go b/envconfig/config.go
+index a5fbf4fb5..f57ed86d1 100644
+--- a/envconfig/config.go
++++ b/envconfig/config.go
+@@ -401,7 +401,7 @@ func loadServerConfig() {
+ 	cfg := serverConfigData{}
+ 	home, err := os.UserHomeDir()
+ 	if err == nil {
+-		path := filepath.Join(home, ".ollama", "server.json")
++		path := filepath.Join(home, ".ollama-tr", "server.json")
+ 		data, err := os.ReadFile(path)
+ 		if err != nil {
+ 			if !errors.Is(err, os.ErrNotExist) {
+diff --git a/envconfig/config_test.go b/envconfig/config_test.go
+index c49198c07..7d8513147 100644
+--- a/envconfig/config_test.go
++++ b/envconfig/config_test.go
+@@ -415,7 +415,7 @@ func TestNoCloud(t *testing.T) {
+ 		t.Run(tt.name, func(t *testing.T) {
+ 			home := t.TempDir()
+ 			if tt.configContent != "" {
+-				configDir := filepath.Join(home, ".ollama")
++				configDir := filepath.Join(home, ".ollama-tr")
+ 				if err := os.MkdirAll(configDir, 0o755); err != nil {
+ 					t.Fatal(err)
+ 				}
+diff --git a/internal/cloud/policy_test.go b/internal/cloud/policy_test.go
+index 28c36eba3..867b30a28 100644
+--- a/internal/cloud/policy_test.go
++++ b/internal/cloud/policy_test.go
+@@ -50,7 +50,7 @@ func TestStatus(t *testing.T) {
+ 		t.Run(tt.name, func(t *testing.T) {
+ 			home := t.TempDir()
+ 			if tt.configContent != "" {
+-				configPath := filepath.Join(home, ".ollama", "server.json")
++				configPath := filepath.Join(home, ".ollama-tr", "server.json")
+ 				if err := os.MkdirAll(filepath.Dir(configPath), 0o755); err != nil {
+ 					t.Fatal(err)
+ 				}
+diff --git a/internal/onboarding/state.go b/internal/onboarding/state.go
+index 5f76e0cee..e747f544a 100644
+--- a/internal/onboarding/state.go
++++ b/internal/onboarding/state.go
+@@ -23,7 +23,7 @@ func (s State) path() (string, error) {
+ 		if err != nil {
+ 			return "", err
+ 		}
+-		dir = filepath.Join(home, ".ollama")
++		dir = filepath.Join(home, ".ollama-tr")
+ 	}
+ 	return filepath.Join(dir, fmt.Sprintf("onboarding-v%d.completed", CurrentVersion)), nil
+ }
+diff --git a/readline/history.go b/readline/history.go
+index bf3cafe25..029085aef 100644
+--- a/readline/history.go
++++ b/readline/history.go
+@@ -43,7 +43,7 @@ func (h *History) Init() error {
+ 		return err
+ 	}
+ 
+-	path := filepath.Join(home, ".ollama", "history")
++	path := filepath.Join(home, ".ollama-tr", "history")
+ 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+ 		return err
+ 	}
+diff --git a/server/codex_proxy.go b/server/codex_proxy.go
+index 3e6779ea5..08a7b3894 100644
+--- a/server/codex_proxy.go
++++ b/server/codex_proxy.go
+@@ -28,7 +28,7 @@ func newCodexDesktopProxy() (http.Handler, error) {
+ 		ChatGPTURL:         codexDesktopChatGPTURL,
+ 		OpenAIURL:          codexDesktopOpenAIURL,
+ 		RoutingCatalogPath: filepath.Join(home, ".codex", proxy.CodexDesktopRoutingCatalogFilename),
+-		ActivityLogPath:    filepath.Join(home, ".ollama", "logs", codexDesktopLogFilename),
++		ActivityLogPath:    filepath.Join(home, ".ollama-tr", "logs", codexDesktopLogFilename),
+ 		Logger:             slog.Default(),
+ 	})
+ }
+diff --git a/server/model_recommendations.go b/server/model_recommendations.go
+index fc02677ae..62993cde8 100644
+--- a/server/model_recommendations.go
++++ b/server/model_recommendations.go
+@@ -311,7 +311,7 @@ func modelRecommendationsSnapshotPath() (string, error) {
+ 	if err != nil {
+ 		return "", err
+ 	}
+-	return filepath.Join(home, ".ollama", "cache", "model-recommendations.json"), nil
++	return filepath.Join(home, ".ollama-tr", "cache", "model-recommendations.json"), nil
+ }
+ 
+ func validateModelRecommendations(recs []api.ModelRecommendation) ([]api.ModelRecommendation, error) {
+diff --git a/server/model_recommendations_test.go b/server/model_recommendations_test.go
+index 8fe5a70b3..8f86632ee 100644
+--- a/server/model_recommendations_test.go
++++ b/server/model_recommendations_test.go
+@@ -633,7 +633,7 @@ func writeTestOllamaPrivateKey(t *testing.T, home string) {
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+-	keyPath := filepath.Join(home, ".ollama", "id_ed25519")
++	keyPath := filepath.Join(home, ".ollama-tr", "id_ed25519")
+ 	if err := os.MkdirAll(filepath.Dir(keyPath), 0o755); err != nil {
+ 		t.Fatal(err)
+ 	}

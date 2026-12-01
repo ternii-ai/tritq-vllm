@@ -1,0 +1,4 @@
+# Qwen3.6-35B-A3B TR2.25-G for ollama-tr (huggingface.co/Ternii/Qwen3.6-35B-A3B-TR2.25-G-GGUF).
+# Put this file next to the downloaded GGUF and run: ollama-tr create olm-qwen3.6-35b-a3b-tr2.25-g -f qwen36-35b-tr225.Modelfile
+FROM ./Qwen3.6-35B-A3B-TR2.25-G.gguf
+PARAMETER num_ctx 4096

@@ -1,0 +1,7 @@
+# Qwen3.8-Flash-Next TR2.31-G + MTP drafting (Q4_K head, 1 draft token) for machines that hold the whole model in memory
+# (DGX Spark). Needs Qwen3.8-Flash-Next-TR2.31-G-MTP-Q4_K_M.gguf next to the 8 parts.
+FROM ./Qwen3.8-Flash-Next-TR2.31-G-0000*-of-00008.gguf
+DRAFT ./Qwen3.8-Flash-Next-TR2.31-G-MTP-Q4_K_M.gguf
+PARAMETER draft_num_predict 1
+PARAMETER num_ctx 32768
+PARAMETER num_batch 1024

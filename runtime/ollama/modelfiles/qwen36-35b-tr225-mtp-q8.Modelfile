@@ -1,0 +1,6 @@
+# Qwen3.6-35B-A3B TR2.25-G + MTP drafting with the Q8_0 head, 2 draft tokens (Macs with 24 GB or more; the one-line installer's setting).
+# Needs Qwen3.6-35B-A3B-TR2.25-G-MTP-Q8_0.gguf from the same Hugging Face repo, next to the model.
+FROM ./Qwen3.6-35B-A3B-TR2.25-G.gguf
+DRAFT ./Qwen3.6-35B-A3B-TR2.25-G-MTP-Q8_0.gguf
+PARAMETER draft_num_predict 2
+PARAMETER num_ctx 4096

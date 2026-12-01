@@ -1,0 +1,169 @@
+diff --git a/envconfig/config.go b/envconfig/config.go
+index 119ffe79c..a5fbf4fb5 100644
+--- a/envconfig/config.go
++++ b/envconfig/config.go
+@@ -18,9 +18,9 @@ import (
+ )
+ 
+ // Host returns the scheme and host. Host can be configured via the OLLAMA_HOST environment variable.
+-// Default is scheme "http" and host "127.0.0.1:11434"
++// Default is scheme "http" and host "127.0.0.1:11435" (ollama-tr: one above stock Ollama's 11434, so both can run side by side)
+ func Host() *url.URL {
+-	defaultPort := "11434"
++	defaultPort := "11435"
+ 
+ 	s := strings.TrimSpace(Var("OLLAMA_HOST"))
+ 	scheme, hostport, ok := strings.Cut(s, "://")
+@@ -109,7 +109,7 @@ func AllowedOrigins() (origins []string) {
+ }
+ 
+ // Models returns the path to the models directory. Models directory can be configured via the OLLAMA_MODELS environment variable.
+-// Default is $HOME/.ollama/models
++// Default is $HOME/.ollama-tr/models (ollama-tr keeps its models apart from stock Ollama's $HOME/.ollama/models)
+ func Models() string {
+ 	if s := Var("OLLAMA_MODELS"); s != "" {
+ 		return s
+@@ -120,7 +120,7 @@ func Models() string {
+ 		panic(err)
+ 	}
+ 
+-	return filepath.Join(home, ".ollama", "models")
++	return filepath.Join(home, ".ollama-tr", "models")
+ }
+ 
+ // KeepAlive returns the duration that models stay loaded in memory. KeepAlive can be configured via the OLLAMA_KEEP_ALIVE environment variable.
+@@ -321,7 +321,7 @@ func AsMap() map[string]EnvVar {
+ 		"OLLAMA_IGPU_ENABLE":          {"OLLAMA_IGPU_ENABLE", String("OLLAMA_IGPU_ENABLE")(), "Enable integrated GPUs"},
+ 		"LLAMA_ARG_FIT":               {"LLAMA_ARG_FIT", String("LLAMA_ARG_FIT")(), "Enable llama.cpp automatic fit of unset memory options (default \"on\")"},
+ 		"LLAMA_ARG_FIT_TARGET":        {"LLAMA_ARG_FIT_TARGET", String("LLAMA_ARG_FIT_TARGET")(), "Target free VRAM margin per device for llama.cpp fit (MiB)"},
+-		"OLLAMA_HOST":                 {"OLLAMA_HOST", Host(), "IP Address for the ollama server (default 127.0.0.1:11434)"},
++		"OLLAMA_HOST":                 {"OLLAMA_HOST", Host(), "IP Address for the ollama server (default 127.0.0.1:11435)"},
+ 		"OLLAMA_KEEP_ALIVE":           {"OLLAMA_KEEP_ALIVE", KeepAlive(), "The duration that models stay loaded in memory (default \"5m\")"},
+ 		"OLLAMA_LLM_LIBRARY":          {"OLLAMA_LLM_LIBRARY", LLMLibrary(), "Set LLM library to bypass autodetection"},
+ 		"OLLAMA_LOAD_TIMEOUT":         {"OLLAMA_LOAD_TIMEOUT", LoadTimeout(), "How long to allow model loads to stall before giving up (default \"5m\")"},
+diff --git a/envconfig/config_test.go b/envconfig/config_test.go
+index 1a9d77f07..c49198c07 100644
+--- a/envconfig/config_test.go
++++ b/envconfig/config_test.go
+@@ -17,23 +17,23 @@ func TestHost(t *testing.T) {
+ 		value  string
+ 		expect string
+ 	}{
+-		"empty":               {"", "http://127.0.0.1:11434"},
+-		"only address":        {"1.2.3.4", "http://1.2.3.4:11434"},
++		"empty":               {"", "http://127.0.0.1:11435"},
++		"only address":        {"1.2.3.4", "http://1.2.3.4:11435"},
+ 		"only port":           {":1234", "http://:1234"},
+ 		"address and port":    {"1.2.3.4:1234", "http://1.2.3.4:1234"},
+-		"hostname":            {"example.com", "http://example.com:11434"},
++		"hostname":            {"example.com", "http://example.com:11435"},
+ 		"hostname and port":   {"example.com:1234", "http://example.com:1234"},
+ 		"zero port":           {":0", "http://:0"},
+-		"too large port":      {":66000", "http://:11434"},
+-		"too small port":      {":-1", "http://:11434"},
+-		"ipv6 localhost":      {"[::1]", "http://[::1]:11434"},
+-		"ipv6 world open":     {"[::]", "http://[::]:11434"},
+-		"ipv6 no brackets":    {"::1", "http://[::1]:11434"},
++		"too large port":      {":66000", "http://:11435"},
++		"too small port":      {":-1", "http://:11435"},
++		"ipv6 localhost":      {"[::1]", "http://[::1]:11435"},
++		"ipv6 world open":     {"[::]", "http://[::]:11435"},
++		"ipv6 no brackets":    {"::1", "http://[::1]:11435"},
+ 		"ipv6 + port":         {"[::1]:1337", "http://[::1]:1337"},
+-		"extra space":         {" 1.2.3.4 ", "http://1.2.3.4:11434"},
+-		"extra quotes":        {"\"1.2.3.4\"", "http://1.2.3.4:11434"},
+-		"extra space+quotes":  {" \" 1.2.3.4 \" ", "http://1.2.3.4:11434"},
+-		"extra single quotes": {"'1.2.3.4'", "http://1.2.3.4:11434"},
++		"extra space":         {" 1.2.3.4 ", "http://1.2.3.4:11435"},
++		"extra quotes":        {"\"1.2.3.4\"", "http://1.2.3.4:11435"},
++		"extra space+quotes":  {" \" 1.2.3.4 \" ", "http://1.2.3.4:11435"},
++		"extra single quotes": {"'1.2.3.4'", "http://1.2.3.4:11435"},
+ 		"http":                {"http://1.2.3.4", "http://1.2.3.4:80"},
+ 		"http port":           {"http://1.2.3.4:4321", "http://1.2.3.4:4321"},
+ 		"https":               {"https://1.2.3.4", "https://1.2.3.4:443"},
+@@ -57,18 +57,18 @@ func TestConnectableHost(t *testing.T) {
+ 		value  string
+ 		expect string
+ 	}{
+-		"empty":                    {"", "http://127.0.0.1:11434"},
+-		"localhost":                {"127.0.0.1", "http://127.0.0.1:11434"},
++		"empty":                    {"", "http://127.0.0.1:11435"},
++		"localhost":                {"127.0.0.1", "http://127.0.0.1:11435"},
+ 		"localhost and port":       {"127.0.0.1:1234", "http://127.0.0.1:1234"},
+-		"ipv4 unspecified":         {"0.0.0.0", "http://127.0.0.1:11434"},
++		"ipv4 unspecified":         {"0.0.0.0", "http://127.0.0.1:11435"},
+ 		"ipv4 unspecified + port":  {"0.0.0.0:1234", "http://127.0.0.1:1234"},
+-		"ipv6 unspecified":         {"[::]", "http://[::1]:11434"},
++		"ipv6 unspecified":         {"[::]", "http://[::1]:11435"},
+ 		"ipv6 unspecified + port":  {"[::]:1234", "http://[::1]:1234"},
+-		"ipv6 localhost":           {"[::1]", "http://[::1]:11434"},
++		"ipv6 localhost":           {"[::1]", "http://[::1]:11435"},
+ 		"ipv6 localhost + port":    {"[::1]:1234", "http://[::1]:1234"},
+-		"specific address":         {"192.168.1.5", "http://192.168.1.5:11434"},
++		"specific address":         {"192.168.1.5", "http://192.168.1.5:11435"},
+ 		"specific address + port":  {"192.168.1.5:8080", "http://192.168.1.5:8080"},
+-		"hostname":                 {"example.com", "http://example.com:11434"},
++		"hostname":                 {"example.com", "http://example.com:11435"},
+ 		"hostname and port":        {"example.com:1234", "http://example.com:1234"},
+ 		"https unspecified + port": {"https://0.0.0.0:4321", "https://127.0.0.1:4321"},
+ 	}
+diff --git a/server/create.go b/server/create.go
+index a58d332ab..1873998f8 100644
+--- a/server/create.go
++++ b/server/create.go
+@@ -10,6 +10,7 @@ import (
+ 	"io"
+ 	"io/fs"
+ 	"log/slog"
++	"maps"
+ 	"math"
+ 	"net"
+ 	"net/http"
+@@ -17,6 +18,7 @@ import (
+ 	"os"
+ 	"path"
+ 	"path/filepath"
++	"regexp"
+ 	"runtime/debug"
+ 	"slices"
+ 	"strconv"
+@@ -861,6 +863,9 @@ func createModel(ctx context.Context, r api.CreateRequest, name model.Name, base
+ 				config.ModelFamily = cmp.Or(config.ModelFamily, layer.GGUF.Architecture())
+ 				config.ModelType = cmp.Or(config.ModelType, format.HumanNumber(layer.parameterCount))
+ 				config.FileType = cmp.Or(config.FileType, layer.GGUF.FileType().String())
++				if label := trFileTypeLabel(r.Files, layer.GGUF); label != "" {
++					config.FileType = label
++				}
+ 				architecture := layer.GGUF.Architecture()
+ 				if !slices.Contains(config.ModelFamilies, architecture) {
+ 					config.ModelFamilies = append(config.ModelFamilies, architecture)
+@@ -1289,3 +1294,29 @@ func dtypeClass(fileType string) string {
+ 		return strings.ToLower(fileType)
+ 	}
+ }
++
++// trNameRe matches a TR Quantisation name such as TR2.25-G or TR2.27-GK in a file name.
++var trNameRe = regexp.MustCompile(`TR[0-9]+\.[0-9]+(-[A-Z]+)?`)
++
++// trFileTypeLabel (ollama-tr) returns the label shown as the quantization of a model whose
++// GGUF holds TR Quantisation trit tensors: the TR name from the source file name, else "TR".
++// Such files carry a stock general.file_type (e.g. Q8_0), which would otherwise be shown.
++func trFileTypeLabel(files map[string]string, meta *gguf.Metadata) string {
++	hasTQ := false
++	for _, t := range meta.TensorInfos() {
++		if t.Type == gguf.TensorTypeTQ9_128 || t.Type == gguf.TensorTypeTQ27_128 || t.Type == gguf.TensorTypeTQ81_128 {
++			hasTQ = true
++			break
++		}
++	}
++	if !hasTQ {
++		return ""
++	}
++	names := slices.Sorted(maps.Keys(files))
++	for _, name := range names {
++		if m := trNameRe.FindString(filepath.Base(name)); m != "" {
++			return m
++		}
++	}
++	return "TR"
++}

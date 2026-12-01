@@ -1,0 +1,28 @@
+diff --git a/llm/llama_server.go b/llm/llama_server.go
+index d4a6dd610..fe2684c65 100644
+--- a/llm/llama_server.go
++++ b/llm/llama_server.go
+@@ -890,14 +890,18 @@ const (
+ )
+ 
+ func appendDraftArgs(params []string, draftType, draftModelPath string, opts api.Options) []string {
+-	if draftType == "" && draftModelPath == "" {
+-		return params
+-	}
+-	if opts.DraftNumPredict <= 0 {
++	// OLLAMA_TR_SPEC_TYPE (e.g. "ngram-mod"): extra llama-server draft type, alone or ahead of the model's own draft type.
++	extra := strings.TrimSpace(os.Getenv("OLLAMA_TR_SPEC_TYPE"))
++	if (draftType == "" && draftModelPath == "") || opts.DraftNumPredict <= 0 {
++		if extra != "" {
++			params = append(params, "--spec-type", extra)
++		}
+ 		return params
+ 	}
+ 
+-	if draftType != "" {
++	if extra != "" && draftType != "" {
++		params = append(params, "--spec-type", extra+","+draftType)
++	} else if draftType != "" {
+ 		params = append(params, "--spec-type", draftType)
+ 	}
+ 	params = append(params, "--spec-draft-n-max", strconv.Itoa(opts.DraftNumPredict))

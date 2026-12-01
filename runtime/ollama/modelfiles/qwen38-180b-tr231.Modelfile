@@ -1,0 +1,9 @@
+# Qwen3.8-Flash-Next TR2.31-G (180B total) for ollama-tr (huggingface.co/Ternii/Qwen3.8-Flash-Next-TR2.31-G-GGUF), 8 GGUF parts.
+# Put this file next to the 8 parts. Prompts are read in batches of 2,048 tokens (Ollama's default on small machines is 512).
+# On a 16 GB MacBook Air, the installer's settings (this batch + 32k context + the expert predictor) read a 2.4k-token prompt at
+# ~126 tok/s, against ~93-97 at Ollama's defaults.
+# On Macs below 128 GB, start ollama-tr serve with the expert-cache and predictor environment that mac/qwen38-16gb.sh sets
+# (TR_OLLAMA path in github.com/ternii-ai/tritq-vllm); without it the model does not fit.
+FROM ./Qwen3.8-Flash-Next-TR2.31-G-0000*-of-00008.gguf
+PARAMETER num_ctx 32768
+PARAMETER num_batch 2048

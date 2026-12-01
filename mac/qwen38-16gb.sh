@@ -14,6 +14,8 @@
 # TR_NGRAM=0 (turn off n-gram drafting, which is on by default: it speeds up answers that repeat text from the prompt, such as code edits),
 # TR_MTP=0 (128 GB Macs only: turn off MTP drafting and skip its 2.7 GB download; on by default there: a small multi-token-prediction head
 # drafts the next token), TR_FAST=0 (128 GB Macs only: turn off the host speed-ups, on by default there; same answers either way).
+# TR_OLLAMA=1 (serve the model with ollama-tr, an unofficial build of Ollama that runs the TR models, instead of llama-server: the Ollama
+# API on port 11435 (or TR_PORT), beside any normal Ollama install; same drafting and expert-cache settings; no web page is opened).
 set -euo pipefail
 { # the whole script is one block, so a cut-off download of this file runs nothing
 
@@ -46,6 +48,10 @@ if [ "$(( $(sysctl -n hw.memsize) / 1073741824 ))" -ge 128 ] && [ -z "${TR_CACHE
 "
 fi
 
+OT_REL=ollama-tr-0.40.19-r10
+OT_URL=https://github.com/ternii-ai/tritq-vllm/releases/download/$OT_REL/ollama-tr-macos-arm64.tar.gz
+OT_SHA=4b5551ecc2bee5e3a97faec1d1f49f42061245bf666285583138a6d1d11fa2f8
+
 say() { printf '\033[1m%s\033[0m\n' "$*"; }
 die() { printf '\033[31mError: %s\033[0m\n' "$*" >&2; exit 1; }
 
@@ -56,6 +62,9 @@ OSV=$(sw_vers -productVersion); OSMAJ=${OSV%%.*}; OSMIN=$(echo "$OSV" | cut -d. 
 { [ "$OSMAJ" -gt 13 ] || { [ "$OSMAJ" -eq 13 ] && [ "${OSMIN:-0}" -ge 3 ]; }; } || die "macOS 13.3 or later is needed (this Mac: $OSV)."
 RAM_GB=$(( $(sysctl -n hw.memsize) / 1073741824 ))
 [ "$RAM_GB" -ge 16 ] || die "this model needs a Mac with at least 16 GB of memory (this Mac: $RAM_GB GB)."
+if [ -n "${TR_OLLAMA:-}" ]; then [ "$OSMAJ" -ge 14 ] || die "TR_OLLAMA=1 needs macOS 14 or later (this Mac: $OSV)."; fi
+# Ollama mode for the 180B has only been checked with the below-48 GB settings (16 GB MacBook Air): not offered on bigger Macs yet
+if [ -n "${TR_OLLAMA:-}" ] && [ "$RAM_GB" -ge 48 ]; then die "TR_OLLAMA=1 is offered for this model only on Macs with less than 48 GB so far (this Mac: $RAM_GB GB). Run the line without TR_OLLAMA=1."; fi
 mkdir -p "$DIR/model"
 NEED=0
 while read -r n s h; do
@@ -68,8 +77,18 @@ FREE=$(( $(df -k "$DIR" | awk 'NR==2 {print $4}') * 1024 ))
 
 sha_ok() { [ "$(shasum -a 256 "$1" | awk '{print $1}')" = "$2" ]; }
 
+# ---- ollama-tr (TR_OLLAMA=1) ----
+if [ -n "${TR_OLLAMA:-}" ] && [ ! -f "$DIR/$OT_REL.ok" ]; then
+  say "Downloading ollama-tr ($OT_REL), an unofficial build of Ollama that runs the TR models..."
+  curl -fL --retry 5 --retry-delay 5 -o "$DIR/ollama-tr.tar.gz" "$OT_URL"
+  sha_ok "$DIR/ollama-tr.tar.gz" "$OT_SHA" || die "ollama-tr download failed its checksum; run the line again."
+  rm -rf "$DIR/ollama-tr-macos-arm64"; tar xzf "$DIR/ollama-tr.tar.gz" -C "$DIR"; rm -f "$DIR/ollama-tr.tar.gz"
+  xattr -dr com.apple.quarantine "$DIR/ollama-tr-macos-arm64" 2>/dev/null || true
+  rm -f "$DIR"/ollama-tr-*.ok; touch "$DIR/$OT_REL.ok"
+fi
+
 # ---- llama.cpp-tr ----
-if [ ! -f "$DIR/$REL.ok" ]; then
+if [ -z "${TR_OLLAMA:-}" ] && [ ! -f "$DIR/$REL.ok" ]; then
   say "Downloading llama.cpp-tr ($REL)..."
   curl -fL --retry 5 --retry-delay 5 -o "$DIR/llama.cpp-tr.tar.gz" "$BIN_URL"
   sha_ok "$DIR/llama.cpp-tr.tar.gz" "$BIN_SHA" || die "llama.cpp-tr download failed its checksum; run the line again."
@@ -99,8 +118,35 @@ done <<< "$FILES"
 
 [ -n "${TR_NO_START:-}" ] && { say "Download complete: $DIR"; exit 0; }
 
+# ---- start under ollama-tr (TR_OLLAMA=1) ----
+# ollama-tr serves the Ollama API (port 11435 unless TR_PORT is set) beside any normal Ollama install; its models live in
+# $DIR/ollama-models, where the downloaded files are hard-linked as Ollama's blobs (no second copy on disk; OLLAMA_NOPRUNE=1 stops
+# Ollama from removing those links at start-up before the model is created).
+ollama_start() {   # ollama_start <model name> <Modelfile text> <env...>
+  local NAME=$1 MFT=$2; shift 2
+  local OPORT=${TR_PORT:-11435} OT="$DIR/ollama-tr-macos-arm64/ollama-tr" OM="$DIR/ollama-models"
+  if lsof -nP -iTCP:"$OPORT" -sTCP:LISTEN > /dev/null 2>&1; then die "port $OPORT is in use (ollama-tr already running?). Stop it, or set TR_PORT."; fi
+  mkdir -p "$OM/blobs"
+  while read -r n s h; do [ -n "$n" ] && ln -f "$DIR/model/$n" "$OM/blobs/sha256-$h"; done <<< "$FILES"
+  printf '%s\n' "$MFT" > "$DIR/model/Modelfile"
+  local OENV=(OLLAMA_HOST="127.0.0.1:$OPORT" OLLAMA_MODELS="$OM" OLLAMA_NOPRUNE=1 OLLAMA_NO_CLOUD=1); [ "${TR_NGRAM:-1}" != 0 ] && OENV+=(OLLAMA_TR_SPEC_TYPE=ngram-mod)
+  env "$@" "${OENV[@]}" "$OT" serve > "$DIR/ollama.log" 2>&1 &
+  SP=$!
+  caffeinate -ims -w $SP &
+  trap 'kill $SP 2>/dev/null; wait $SP 2>/dev/null; echo; say "Stopped."; exit 0' TERM INT
+  until curl -s -m 2 "http://127.0.0.1:$OPORT/api/version" | grep -q version; do
+    kill -0 $SP 2>/dev/null || { tail -20 "$DIR/ollama.log"; die "ollama-tr stopped while starting (log: $DIR/ollama.log)."; }
+    sleep 1
+  done
+  (cd "$DIR/model" && env "${OENV[@]}" "$OT" create "$NAME" -f Modelfile > "$DIR/ollama-create.log" 2>&1) || { tail -5 "$DIR/ollama-create.log"; die "ollama-tr could not create $NAME (log: $DIR/ollama-create.log)."; }
+  say "Ready: Ollama API at http://127.0.0.1:$OPORT, model $NAME (log: $DIR/ollama.log). Press Ctrl-C here to stop."
+  say "Chat in another terminal:  OLLAMA_HOST=127.0.0.1:$OPORT \"$OT\" run $NAME --think=false"
+  say "Apps that talk to Ollama (e.g. Open WebUI): use http://127.0.0.1:$OPORT and the model $NAME."
+  wait $SP; exit 0
+}
+
 # ---- start ----
-if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN > /dev/null 2>&1; then die "port $PORT is in use (another server running?). Stop it, or set TR_PORT."; fi
+if [ -z "${TR_OLLAMA:-}" ] && lsof -nP -iTCP:"$PORT" -sTCP:LISTEN > /dev/null 2>&1; then die "port $PORT is in use (another server running?). Stop it, or set TR_PORT."; fi
 RS=(--reasoning off); [ -n "${TR_THINK:-}" ] && RS=()
 # n-gram drafting: guesses the next tokens from text already in the conversation and has the model check them in one batch
 # (measured: about 2x on code edits with the whole model in memory, +19 % on a 16 GB MacBook Air, no change on new text)
@@ -141,6 +187,19 @@ else
   MODE=(); XP+=(LLAMA_MOE_SSD=1 LLAMA_MOE_CACHE_MIB="$CACHE" LLAMA_MOE_CACHE_MAX_BATCH=$MB LLAMA_MOE_ASYNC=1)
   if [ "$RAM_GB" -ge 48 ]; then say "Starting the model ($RAM_GB GB Mac): experts on the SSD behind a $CACHE MiB cache, all 10 experts."
   else say "Starting the model. Close other large apps first: on a 16 GB Mac it uses about 13 GB."; fi
+fi
+if [ -n "${TR_OLLAMA:-}" ]; then
+  # the host speed-ups (128 GB and up) are not used under ollama-tr: they have not been checked there. Below 128 GB the
+  # learned expert predictor is passed by path (Ollama keeps the model in its own store, where the .trpw is not found).
+  [ "$RAM_GB" -ge 128 ] && [ -z "${TR_CACHE_MIB:-}" ] && XP=()
+  [ -n "${MODE[*]:-}" ] || XP+=(LLAMA_MOE_PRED_W="$DIR/model/$MODEL.trpw")
+  MFT="FROM ./$MODEL-0000*-of-00008.gguf"; [ -n "$MTP" ] && MFT="$MFT
+DRAFT ./$MTP
+PARAMETER draft_num_predict 1"
+  MFT="$MFT
+PARAMETER num_ctx $CTX
+PARAMETER num_batch $MB"
+  ollama_start olm-qwen3.8-flash-next-tr2.31-g "$MFT" ${XP[@]+"${XP[@]}"} ${PE[@]+"${PE[@]}"} GGML_SCHED_COPY_CB_FIRST=1 GGML_METAL_OPT_GDNPREP=1 GGML_METAL_OPT_NGATED=1 GGML_TQ_NO_REPACK=1
 fi
 say "The first answer takes a little longer while macOS reads the model from the SSD. Press Ctrl-C here to stop."
 cd "$DIR/llama.cpp-tr-macos-arm64"

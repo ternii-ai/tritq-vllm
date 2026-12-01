@@ -1,0 +1,3 @@
+# Qwen3.6-35B-A3B TR2.27-GK for ollama-tr (huggingface.co/Ternii/Qwen3.6-35B-A3B-TR2.27-GK-GGUF). No MTP head is published for GK.
+FROM ./Qwen3.6-35B-A3B-TR2.27-GK.gguf
+PARAMETER num_ctx 4096

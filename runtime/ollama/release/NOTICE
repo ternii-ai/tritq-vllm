@@ -1,0 +1,18 @@
+ollama-tr - an unofficial build of Ollama that runs the TR Quantisation models - ready-built binaries
+
+ollama-tr is NOT made, endorsed or supported by Ollama. It is Ollama v0.40.19 (github.com/ollama/ollama, MIT,
+Copyright (c) Ollama; LICENSE-ollama) with four small patches (patches 0001-0004 in runtime/ollama of
+github.com/ternii-ai/tritq-vllm, MIT, Copyright 2026 Wai Chung; LICENSE-TR):
+  0001 reads the TR trit tensor types (TQ9_128 / TQ27_128 / TQ81_128) in GGUF files,
+  0002 adds OLLAMA_TR_SPEC_TYPE (n-gram drafting) for the model server,
+  0003 shows the TR name as the quantization, and uses its own port (11435) and model folder (~/.ollama-tr/models),
+  0004 keeps its key, history, settings and caches in ~/.ollama-tr instead of ~/.ollama,
+  so it can run beside a normal Ollama install without touching it.
+Its model server (lib/ollama/llama-server) is built from llama.cpp (github.com/ggml-org/llama.cpp, MIT, Copyright (c) 2023-2026
+The ggml authors; LICENSE-llama.cpp) with the llama.cpp-tr r10 patch series 0001-0044 (MIT, LICENSE-TR); the third-party code it
+embeds is listed in lib/ollama/LLAMA_CPP_VENDORS_LICENSE and lib/ollama/CPP_HTTPLIB_LICENSE.
+The Linux archive also contains the NVIDIA CUDA runtime and cuBLAS libraries (lib/ollama/cuda_v13), redistributed under the
+NVIDIA CUDA Toolkit End User License Agreement, as in Ollama's own Linux releases.
+
+"Ollama" is a trademark of its owner; Qwen is a trademark of Alibaba Cloud; Mac and Metal are trademarks of Apple Inc.;
+NVIDIA, CUDA and DGX are trademarks of NVIDIA Corporation. No affiliation or endorsement is implied.

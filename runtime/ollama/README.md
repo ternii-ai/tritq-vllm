@@ -1,0 +1,117 @@
+# ollama-tr: the TR models in Ollama
+
+**ollama-tr is an unofficial build of [Ollama](https://github.com/ollama/ollama). It is not made, endorsed or supported by Ollama.**
+
+Stock Ollama cannot load the TR Quantisation GGUF files, because its llama.cpp has no TQ9_128 / TQ27_128 / TQ81_128 types. ollama-tr
+is Ollama v0.40.19 with four small patches, built on our llama.cpp-tr (r10). It speaks the same API, so apps that work with Ollama
+(Open WebUI and others) also work with it.
+
+## Install
+
+```bash
+# Mac (Apple silicon, macOS 14 or later, 24 GB or more; tested on a 128 GB Mac): the 35B one-line installer in Ollama mode
+curl -fsSL https://raw.githubusercontent.com/ternii-ai/tritq-vllm/main/mac/qwen36-35b.sh | TR_OLLAMA=1 bash
+# Mac, 180B (Apple silicon, macOS 14 or later, 16 GB to less than 48 GB; tested on a 16 GB MacBook Air): the 180B one-line installer in Ollama mode
+curl -fsSL https://raw.githubusercontent.com/ternii-ai/tritq-vllm/main/mac/qwen38-16gb.sh | TR_OLLAMA=1 bash
+# DGX Spark (Linux arm64 + CUDA): TR_MODEL=35b, gk or 180b
+curl -fsSL https://raw.githubusercontent.com/ternii-ai/tritq-vllm/main/linux/ollama-tr-spark.sh | TR_MODEL=35b bash
+```
+
+Each one does the following:
+
+- downloads ollama-tr and the model, and checks every file's SHA-256;
+- starts `ollama-tr serve` and creates the model with the same drafting settings as the llama-server installers;
+- prints how to chat, for example:
+
+```bash
+OLLAMA_HOST=127.0.0.1:11435 ~/qwen36-35b-tr/ollama-tr-macos-arm64/ollama-tr run olm-qwen3.6-35b-a3b-tr2.25-g --think=false
+```
+
+Ollama mode is not offered yet for the 35B on Macs below 24 GB; use the llama-server installer there. The 180B Ollama mode was
+checked on a 16 GB MacBook Air: the whole model runs on the GPU (49/49 layers) with the experts read from the SSD behind a cache, as in
+the llama-server installer. On a 16 GB Mac it reads long prompts a little slower than the llama-server installer, and it uses
+about 1.4 GB of swap that the llama-server installer does not (Ollama loads the model without mmap). On Macs with 48 GB or more the
+180B installer refuses Ollama mode for now: those settings have not been checked under ollama-tr.
+
+To set it up by hand:
+
+1. Download `ollama-tr-macos-arm64.tar.gz` or `ollama-tr-linux-arm64.tar.gz` from the
+   [release](https://github.com/ternii-ai/tritq-vllm/releases/tag/ollama-tr-0.40.19-r10).
+2. Put a Modelfile from `modelfiles/` next to the model files from Hugging Face. For the 180B on a Mac below 128 GB, start
+   `ollama-tr serve` with the expert-cache and predictor environment that `mac/qwen38-16gb.sh` sets (its `TR_OLLAMA` path);
+   without it the model does not fit.
+3. Run `OLLAMA_NO_CLOUD=1 ollama-tr serve`, then `ollama-tr create <name> -f <Modelfile>`.
+
+## Beside a normal Ollama
+
+- **Its own address:** ollama-tr listens on port **11435** (Ollama uses 11434).
+- **Its own folder:** it keeps everything in **~/.ollama-tr**: models, key, CLI history, settings and caches. Ollama uses ~/.ollama,
+  which ollama-tr does not read or write.
+- **Overrides:** `OLLAMA_MODELS` moves the models. `OLLAMA_HOST` sets the address, and when it has no port, ollama-tr still uses
+  11435. If you export `OLLAMA_HOST` or `OLLAMA_MODELS` for stock Ollama, unset them for ollama-tr; the installers set both.
+- **No ollama.com calls:** with `OLLAMA_NO_CLOUD=1` (the installers set it), ollama-tr makes no connections to ollama.com. You can
+  still pull a model from there yourself. Without it, it fetches Ollama's model recommendations at start-up.
+- **Library models:** see "Known limits".
+
+## Settings
+
+| Setting | Where | What it does |
+|---|---|---|
+| `OLLAMA_TR_SPEC_TYPE=ngram-mod` | environment of `ollama-tr serve` | n-gram drafting: code edits and answers that repeat the prompt get faster. Only ollama-tr has it. |
+| `DRAFT <...>-MTP-Q4_K_M.gguf` + `PARAMETER draft_num_predict 1` | Modelfile | MTP drafting with the model's own small head (Ollama's default would be 4 draft tokens). Macs with 24 GB or more: the Q8_0 head with 2 drafts. |
+| `PARAMETER num_batch 1024` (180B on the DGX Spark) | Modelfile | prompts are read in bigger batches. Ollama picks 512 at its default 262k context; without MTP this setting brought prompt speed back by about 10 %. With MTP drafting on, the gain was cancelled by MTP's own prompt cost (852 vs 855 tok/s). |
+| `OLLAMA_NO_CLOUD=1` | environment of `ollama-tr serve` | no calls to ollama.com |
+
+## Answers and speed (measured)
+
+- **Same replies as our llama-server.** We checked against the published llama.cpp-tr r10 server, run with exactly the llama-server
+  settings ollama-tr chose. Greedy, 16 prompts per setting:
+  - Mac M5 Max, this release: 32/32 identical (35B, and 35B + MTP + n-gram).
+  - DGX Spark: 80/80 identical (35B, 35B + MTP + n-gram, GK, 180B, 180B + MTP + n-gram) on the build before patch 0004, which only
+    moves file paths.
+  - DGX Spark, this release, in a shorter re-check: 31/32. The one difference is the 180B + MTP document-summary prompt. Its wording
+    also changes between runs of the unchanged r10 reference server.
+- **Drafting speed-up on a DGX Spark** (16 prompts, 4 passes, total tokens over total time). This was measured on the r9-based
+  ollama-tr build; r10 changes nothing on this path on CUDA, and it was not re-timed on r10.
+
+| Model | Ollama defaults | ollama-tr with n-gram + MTP | Code edits |
+|---|---|---|---|
+| Qwen3.6-35B-A3B TR2.25-G | 87.0 tok/s | 104.6 tok/s (x1.20) | x2.1 |
+| Qwen3.8-Flash-Next TR2.31-G | 36.6 tok/s | 48.9 tok/s (x1.34) | x3.4 |
+
+- With the same settings, ollama-tr decoded within 2 % of our llama-server.
+- MTP drafting changes the wording of most 180B replies. The published model card reports accuracy level with MTP drafting on.
+
+## Known limits
+
+- **Platforms:** built for macOS arm64 (macOS 14+) and Linux arm64. Tested on an M5 Max Mac (128 GB), a 16 GB MacBook Air (180B only) and a DGX Spark. No Windows or x86 build.
+- **Ollama's own library models are not the target.**
+  - ollama-tr's llama.cpp (b11721 + the TR patches) is older than the one in Ollama v0.40.19 (b12734).
+  - It also skips Ollama's in-memory fixes for older library files.
+  - So some library models may not load, or may behave differently.
+  - In our check on a DGX Spark:
+    - qwen3:0.6b and llama3.2:1b from ollama.com loaded and answered.
+    - Qwen3-0.6B from hf.co loaded, but ignored `think: false`; its first 64 tokens were reasoning.
+    - gemma3:270m (ollama.com and hf.co) loaded but gave an empty reply.
+  - Keep a normal Ollama for library models: ollama-tr runs beside it.
+- **Quantization label:** `ollama show` reports the TR name (e.g. TR2.25-G) only for models created with ollama-tr from files whose name
+  contains it. Otherwise it shows "TR".
+- **Not used under ollama-tr:** the r10 decode loop and host speed-ups (`TR_FAST`). They have not been checked there.
+
+## Build
+
+`release/build_macos_arm64.sh` and `release/build_linux_arm64.sh` build the archives with `OLLAMA_LLAMA_CPP_SOURCE`. The inputs are:
+
+- Ollama v0.40.19 (8ae8acb81afba9c3c67adf08190964eb7d1207ef) + `patches/0001-0004`;
+- the llama.cpp-tr r10 tree (daa0c72c, made by `runtime/llama.cpp/apply.sh`).
+
+The Mac build targets macOS 14.0 for every binary and checks it.
+
+| Patch | Files | What it does |
+|---|---|---|
+| 0001 | `fs/gguf` | the three TR tensor types and their file types |
+| 0002 | `llm/llama_server.go` | `OLLAMA_TR_SPEC_TYPE`, passed to llama-server as `--spec-type`, alone or ahead of Ollama's own `draft-mtp` |
+| 0003 | `server/create.go`, `envconfig` | the TR name as the quantization label; port 11435 and ~/.ollama-tr/models as defaults |
+| 0004 | every `~/.ollama` path | moved to `~/.ollama-tr`: key, history, settings, caches, backups |
+
+Ollama is MIT licensed (Copyright (c) Ollama). The patches are MIT (Copyright 2026 Wai Chung). "Ollama" is a trademark of its owner.
