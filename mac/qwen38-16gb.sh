@@ -13,16 +13,16 @@
 # TR_CTX (context window, default 32768; up to 262144), TR_THINK=1 (let the model think before answering; slower), TR_NO_START=1 (download only),
 # TR_NGRAM=0 (turn off n-gram drafting, which is on by default: it speeds up answers that repeat text from the prompt, such as code edits),
 # TR_MTP=0 (128 GB Macs only: turn off MTP drafting and skip its 2.7 GB download; on by default there: a small multi-token-prediction head
-# drafts the next token).
+# drafts the next token), TR_FAST=0 (128 GB Macs only: turn off the host speed-ups, on by default there; same answers either way).
 set -euo pipefail
 { # the whole script is one block, so a cut-off download of this file runs nothing
 
 DIR=${TR_DIR:-$HOME/qwen38-tr}
 PORT=${TR_PORT:-8080}
 CTX=${TR_CTX:-32768}
-REL=llama.cpp-tr-b11721-r9
+REL=llama.cpp-tr-b11721-r10
 BIN_URL=https://github.com/ternii-ai/tritq-vllm/releases/download/$REL/llama.cpp-tr-macos-arm64.tar.gz
-BIN_SHA=76d5ddcf0b8e51c4eb8f7a86d89fb25b5147f5136aac7c8d7d2fe4bb7b95b6f0
+BIN_SHA=40d1e4a451daa06d670e54977c5c80691df0bffcaf0b357c41c64316e3d03c2c
 HF=https://huggingface.co/Ternii/Qwen3.8-Flash-Next-TR2.31-G-GGUF/resolve/main
 MODEL=Qwen3.8-Flash-Next-TR2.31-G
 # name  size  sha256
@@ -116,6 +116,10 @@ NG=(); [ -n "$SPEC" ] && NG=(--spec-type "$SPEC"); [ -n "$MTP" ] && NG+=(-md "$D
 PF=(-ub 2048 -b 2048); PE=(GGML_METAL_TQD_MM=1); MB=2048
 if [ "$RAM_GB" -ge 128 ] && [ -z "${TR_CACHE_MIB:-}" ]; then
   MODE=(-fit off)
+  # host speed-ups (128 GB and up): greedy token picked straight from the logits, the CPU polls the GPU instead of sleeping (at most
+  # 40 ms), and an unchanged command buffer is reused without the full re-check; same answers, timing only (measured on an M5 Max:
+  # about 1.03x with the drafting above, 1.14x without it). Not with the SSD cache: on a 16 GB MacBook Air they made it slower.
+  [ "${TR_FAST:-1}" != 0 ] && XP=(LLAMA_SAMPLER_FAST_GREEDY=1 GGML_METAL_SYNC_SPIN=1 GGML_METAL_TRUST_SCHED=1)
   say "Starting the model fully in memory ($RAM_GB GB Mac, all 10 experts${MTP:+, MTP drafting}). Loading reads about 90 GB from the SSD the first time."
 else
   if [ "$RAM_GB" -ge 64 ]; then CACHE=35000; XP=(LLAMA_MOE_EXPERTS=0)

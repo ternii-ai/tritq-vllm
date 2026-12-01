@@ -1,0 +1,90 @@
+From a7b1e584919f50592559d5350b20beb15e736b94 Mon Sep 17 00:00:00 2001
+From: Wai Chung <351198037+ternii-ai@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 12:00:10 +0000
+Subject: [PATCH 37/44] ggml-metal: dense-trit expert mat-vec shape 4 rows x 2
+ simdgroups on Max / Ultra GPUs
+
+GGML_METAL_TQD_ID_NR0 (2 | 4 | 8 | 16) and GGML_METAL_TQD_ID_NSG (1 | 2 | 4)
+set the rows per simdgroup and the simdgroups per threadgroup of the
+one-token TQ9 / TQ27 / TQ81 MUL_MAT_ID kernel (kernels for 2, 4 and 16
+rows added). Only the row-to-simdgroup mapping changes: every row is
+computed by one simdgroup with the same lane split and the same order,
+so the results are bit-identical. Default: 4 x 2 when the GPU name has
+"Max" or "Ultra" (swept on an M5 Max: the expert mat-vecs run at about
+55-61 % of the bandwidth with the stock 8 x 1), the stock 8 x 1
+elsewhere (the base-M5 sweep it came from).
+Measured on the M5 Max (burst, interleaved passes):
+0035-0037 together vs 0028-0034: 35B x1.029 [0.995-1.039] (5 passes), 180B x1.017
+[1.011-1.027] (4 passes); this patch on top of 0035-0036: 35B +0.7 %, 180B +0.8 %.
+---
+ ggml/src/ggml-metal/ggml-metal-device.cpp | 24 +++++++++++++++++++++--
+ ggml/src/ggml-metal/kernels/mul_mv.metal  | 11 +++++++++++
+ 2 files changed, 33 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index 392844c43..46e63b2e4 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -1291,6 +1291,25 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_epi(ggml_
+     return res;
+ }
+ 
++// GGML_METAL_TQD_ID_NR0 (2 | 4 | 8 | 16) / GGML_METAL_TQD_ID_NSG (1 | 2 | 4): rows per simdgroup / simdgroups per threadgroup of the
++// one-token dense-trit expert mat-vec. Only the row-to-simdgroup mapping changes; every row is computed alike.
++// Default: 4 rows x 2 simdgroups on the large GPUs (name with "Max" / "Ultra": measured on an M5 Max), the stock 8 x 1 elsewhere
++// (the base-M5 sweep noted at N_R0_TQD_ID in ggml-metal-impl.h).
++static void ggml_metal_tqd_id_shape(ggml_metal_library_t lib, int * nr0, int * nsg) {
++    static int r = -1, g = -1;
++    if (r < 0) {
++        const char * desc = ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->desc;
++        const bool big = strstr(desc, "Max") != nullptr || strstr(desc, "Ultra") != nullptr;
++        const int r_def = big ? 4 : N_R0_TQD_ID;
++        const int g_def = big ? 2 : N_SG_TQD_ID;
++        const char * e = getenv("GGML_METAL_TQD_ID_NR0"); r = e ? atoi(e) : r_def;
++        if (r != 2 && r != 4 && r != 8 && r != 16) r = r_def;
++        const char * f = getenv("GGML_METAL_TQD_ID_NSG"); g = f ? atoi(f) : g_def;
++        if (g != 1 && g != 2 && g != 4) g = g_def;
++    }
++    *nr0 = r; *nsg = g;
++}
++
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_amax_part(ggml_metal_library_t lib) {
+     char base[256];
+     char name[256];
+@@ -1427,8 +1446,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
+         case GGML_TYPE_TQ27_128:
+         case GGML_TYPE_TQ81_128:
+             {
+-                nsg = N_SG_TQD_ID;
+-                nr0 = N_R0_TQD_ID;
++                ggml_metal_tqd_id_shape(lib, &nr0, &nsg);
++                static char sfx[8];
++                if (nr0 != N_R0_TQD_ID) { snprintf(sfx, sizeof(sfx), "_r%d", nr0); suffix = sfx; }
+             } break;
+         case GGML_TYPE_Q4_0:
+             {
+diff --git a/ggml/src/ggml-metal/kernels/mul_mv.metal b/ggml/src/ggml-metal/kernels/mul_mv.metal
+index 07bb7751b..18ac2203c 100644
+--- a/ggml/src/ggml-metal/kernels/mul_mv.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mv.metal
+@@ -3671,6 +3671,17 @@ template [[host_name("kernel_mul_mv_id_q5_1_f32")]]    kernel kernel_mul_mv_id_t
+ template [[host_name("kernel_mul_mv_id_tq9_128_f32")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_tqd_f32_impl<block_tq9_128, 9, 16, N_R0_TQD_ID>>>;
+ template [[host_name("kernel_mul_mv_id_tq27_128_f32")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_tqd_f32_impl<block_tq27_128, 27, 24, N_R0_TQD_ID>>>;
+ template [[host_name("kernel_mul_mv_id_tq81_128_f32")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_tqd_f32_impl<block_tq81_128, 81, 32, N_R0_TQD_ID>>>;
++// GGML_METAL_TQD_ID_NR0: other rows-per-simdgroup counts for the expert mat-vec (same per-row arithmetic)
++template [[host_name("kernel_mul_mv_id_tq9_128_f32_r4")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_tqd_f32_impl<block_tq9_128, 9, 16, 4>>>;
++template [[host_name("kernel_mul_mv_id_tq27_128_f32_r4")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_tqd_f32_impl<block_tq27_128, 27, 24, 4>>>;
++template [[host_name("kernel_mul_mv_id_tq81_128_f32_r4")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_tqd_f32_impl<block_tq81_128, 81, 32, 4>>>;
++template [[host_name("kernel_mul_mv_id_tq9_128_f32_r16")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_tqd_f32_impl<block_tq9_128, 9, 16, 16>>>;
++template [[host_name("kernel_mul_mv_id_tq27_128_f32_r16")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_tqd_f32_impl<block_tq27_128, 27, 24, 16>>>;
++template [[host_name("kernel_mul_mv_id_tq81_128_f32_r16")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_tqd_f32_impl<block_tq81_128, 81, 32, 16>>>;
++template [[host_name("kernel_mul_mv_id_tq9_128_f32_r2")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_tqd_f32_impl<block_tq9_128, 9, 16, 2>>>;
++template [[host_name("kernel_mul_mv_id_tq27_128_f32_r2")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_tqd_f32_impl<block_tq27_128, 27, 24, 2>>>;
++template [[host_name("kernel_mul_mv_id_tq81_128_f32_r2")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_tqd_f32_impl<block_tq81_128, 81, 32, 2>>>;
++
+ 
+ template [[host_name("kernel_mul_mv_id_mxfp4_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_mxfp4_f32_impl<N_R0_MXFP4>>>;
+ 
+-- 
+2.54.0 (Apple Git-157)
+

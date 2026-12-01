@@ -1,0 +1,225 @@
+From b85d8b79df92c4046a38e13f8ddfba5d9872b2f2 Mon Sep 17 00:00:00 2001
+From: Wai Chung <351198037+ternii-ai@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 06:49:32 +0000
+Subject: [PATCH 44/44] common, ggml-metal: host bundle for the 180B in-memory
+ mode (fast greedy, capped sync spin, trusted scheduler graphs)
+
+Three host-side switches, each exact (timing only) and off by default:
+- LLAMA_SAMPLER_FAST_GREEDY=1: when the sampler chain can only return the first index of the maximum logit (top_k == 1,
+  neutral penalties / DRY / bias, no grammar, no n_probs), the token is the argmax taken straight from the logits (suppressed
+  tokens excluded) instead of filling and sorting a full-vocabulary candidate array. Same token by construction.
+- GGML_METAL_SYNC_SPIN=1: ggml_metal_synchronize polls the last command buffer instead of sleeping in waitUntilCompleted, capped
+  at GGML_METAL_SYNC_SPIN_US (default 40000 us) after which it sleeps as before, so prompt batches do not keep a core spinning.
+- GGML_METAL_TRUST_SCHED=1: the pre-encoded command buffer is reused without the whole-graph snapshot compare when the graph is
+  one the scheduler split (it reached graph_optimize, which drops every pre-encode and bumps graph_gen) and nothing was re-split
+  since. Graphs computed without the scheduler (test-backend-ops) keep the full compare.
+---
+ common/sampling.cpp                      | 61 +++++++++++++++++++++
+ ggml/src/ggml-metal/ggml-metal-context.m | 67 +++++++++++++++++++++++-
+ 2 files changed, 127 insertions(+), 1 deletion(-)
+
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+index 564fa9c4d..87f40903e 100644
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -125,6 +125,13 @@ struct common_sampler {
+     // for rejection sampling; independent of the draft, or the target distribution is not preserved
+     std::mt19937 rng;
+ 
++    // greedy fast path (LLAMA_SAMPLER_FAST_GREEDY): when the chain can only ever return the first index of the maximum logit
++    // (top_k == 1, neutral penalties/dry/bias), take that argmax straight from the logits instead of filling and sorting a
++    // full-vocabulary candidate array. Same token by construction (top_k(1) = std::partial_sort with k = 1 keeps the first
++    // maximum; every later sampler sees one candidate).
++    bool fast_greedy = false;
++    std::vector<uint8_t> suppressed; // tokens the logit-bias sampler sets to -INF (vocab suppress list)
++
+     void reset() {
+         prev.clear();
+ 
+@@ -431,6 +438,36 @@ struct common_sampler * common_sampler_init(
+         params.backend_sampling = false;
+     }
+ 
++    bool fast_greedy = false;
++    std::vector<uint8_t> suppressed;
++    {
++        const char * e = getenv("LLAMA_SAMPLER_FAST_GREEDY");
++        const bool want = e ? atoi(e) != 0 : false;
++        bool has_top_k = false;
++        bool other_ok  = true;
++        for (const auto & c : params.samplers) {
++            switch (c) {
++                case COMMON_SAMPLER_TYPE_TOP_K: has_top_k = true; break;
++                case COMMON_SAMPLER_TYPE_ADAPTIVE_P:
++                case COMMON_SAMPLER_TYPE_INFILL: other_ok = false; break;
++                case COMMON_SAMPLER_TYPE_TOP_N_SIGMA: if (params.top_n_sigma > 0.0f && !has_top_k) other_ok = false; break;
++                default: break;
++            }
++        }
++        fast_greedy = want && params.mirostat == 0 && params.n_probs == 0 && !grmr && !rbudget && !params.backend_sampling &&
++            has_top_k && params.top_k == 1 && other_ok && params.logit_bias.empty() &&
++            params.penalty_repeat == 1.0f && params.penalty_freq == 0.0f && params.penalty_present == 0.0f &&
++            params.dry_multiplier == 0.0f;
++        if (fast_greedy) {
++            suppressed.assign(llama_vocab_n_tokens(vocab), 0);
++            int32_t n_suppress = 0;
++            const llama_token * sup = llama_vocab_get_suppress_tokens(vocab, &n_suppress);
++            for (int32_t i = 0; i < n_suppress; ++i) {
++                if (sup[i] >= 0 && sup[i] < (llama_token) suppressed.size()) suppressed[sup[i]] = 1;
++            }
++        }
++    }
++
+     auto * result = new common_sampler {
+         /* .params  = */ params,
+         /* .grmr    = */ grmr,
+@@ -441,6 +478,8 @@ struct common_sampler * common_sampler_init(
+         /* .cur_p   = */ {},
+         // mix it, the chain and the draft are seeded from this one too
+         /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
++        /* .fast_greedy = */ fast_greedy,
++        /* .suppressed  = */ std::move(suppressed),
+     };
+ 
+     return result;
+@@ -616,6 +655,28 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
+     auto & chain = gsmpl->chain;
+     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
+ 
++    if (gsmpl->fast_greedy) {
++        // argmax straight from the logits (= top_k(1) + greedy: first maximum in token order, suppressed tokens excluded);
++        // cur_p holds the single surviving candidate, as after the full chain
++        const float * logits = llama_get_logits_ith(ctx, idx);
++        GGML_ASSERT(logits != nullptr);
++        const int32_t n = (int32_t) gsmpl->suppressed.size();
++        const uint8_t * sup = gsmpl->suppressed.data();
++        int32_t best = -1;
++        float   bv   = -INFINITY;
++        for (int32_t t = 0; t < n; ++t) {
++            if (sup[t]) continue;
++            const float v = logits[t];
++            if (best < 0 ? !(v != v) : v > bv) { bv = v; best = t; }
++        }
++        if (best >= 0) {
++            gsmpl->cur.resize(1);
++            gsmpl->cur[0] = llama_token_data{best, bv, 1.0f};
++            cur_p = llama_token_data_array{gsmpl->cur.data(), 1, 0, true};
++            return best;
++        }
++    }
++
+     gsmpl->set_logits(ctx, idx);
+ 
+     // Check if a backend sampler has already sampled a token in which case we
+diff --git a/ggml/src/ggml-metal/ggml-metal-context.m b/ggml/src/ggml-metal/ggml-metal-context.m
+index ecbf38d1f..4cd770534 100644
+--- a/ggml/src/ggml-metal/ggml-metal-context.m
++++ b/ggml/src/ggml-metal/ggml-metal-context.m
+@@ -114,6 +114,11 @@
+     // (tr decode loop) host-opened gate, see ggml_metal_gate_arm()
+     id<MTLSharedEvent> gate_ev;
+     uint64_t           gate_v;
++
++    // (tr host bundle) GGML_METAL_TRUST_SCHED: the last two graphs that reached graph_optimize (i.e. were split by
++    // ggml_backend_sched), see ggml_metal_sched_graph()
++    struct ggml_cgraph *  opt_gf[2];
++    struct ggml_tensor ** opt_nodes[2];
+ };
+ 
+ // (tq expert cache) MoE expert cache, asynchronous in-buffer mode: every graph_compute is ONE command buffer that starts with a
+@@ -497,9 +502,37 @@ void ggml_metal_free(ggml_metal_t ctx) {
+     return ctx->name;
+ }
+ 
++// (tr host bundle) GGML_METAL_SYNC_SPIN=1: synchronize polls the last command buffer's status instead of sleeping in
++// waitUntilCompleted (no thread wake-up latency after the GPU finishes; one busy CPU core while it runs). The poll is capped:
++// after GGML_METAL_SYNC_SPIN_US microseconds (default 40000, i.e. longer than any one-token step) it falls back to the
++// sleeping wait, so long prompt batches do not keep a core spinning. Timing only - no effect on results. Off by default.
++static int64_t ggml_metal_sync_spin_ns(void) {
++    static int64_t v = -1;
++    if (v < 0) {
++        const char * e = getenv("GGML_METAL_SYNC_SPIN");
++        v = 0;
++        if (e && atoi(e) != 0) {
++            const char * u = getenv("GGML_METAL_SYNC_SPIN_US");
++            const long long us = u ? atoll(u) : 40000;
++            v = us > 0 ? (int64_t) us*1000 : 0;
++        }
++    }
++    return v;
++}
++
+ void ggml_metal_synchronize(ggml_metal_t ctx) {
+     // wait for any backend operations to finish
+     if (ctx->cmd_buf_last) {
++        const int64_t spin_ns = ggml_metal_sync_spin_ns();
++        if (spin_ns > 0) {
++            id<MTLCommandBuffer> cb = ctx->cmd_buf_last;
++            const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++            for (uint32_t i = 1; [cb status] < MTLCommandBufferStatusCompleted; ++i) {
++                if ((i & 1023) == 0 && (int64_t) (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) > spin_ns) {
++                    break; // cap reached: sleep in waitUntilCompleted below
++                }
++            }
++        }
+         [ctx->cmd_buf_last waitUntilCompleted];
+         ctx->cmd_buf_last = nil;
+     }
+@@ -871,6 +904,30 @@ static bool ggml_metal_snap_same(ggml_metal_t ctx, const struct ggml_cgraph * gf
+     return true;
+ }
+ 
++// (tr host bundle) GGML_METAL_TRUST_SCHED=1: skip the whole-graph snapshot compare for a graph that reached the backend through
++// ggml_backend_sched. The scheduler calls graph_optimize for every split it (re)builds, and graph_optimize drops every pre-encoded
++// command buffer and bumps graph_gen; a graph the scheduler reuses unchanged (llama's graph reuse) keeps its nodes and buffers.
++// So for such a graph, same address + same node array + same node count + no graph_optimize since the pre-encode is already the
++// "same graph" proof. Graphs computed directly through ggml_backend_graph_compute without the scheduler (test-backend-ops, tools
++// that rebuild a graph in place) never reach graph_optimize, are not in the table, and keep the full compare. Off by default.
++static bool ggml_metal_trust_sched_on(void) {
++    static int v = -1;
++    if (v < 0) { const char * e = getenv("GGML_METAL_TRUST_SCHED"); v = e ? (atoi(e) != 0) : 0; }
++    return v;
++}
++
++static bool ggml_metal_sched_graph(ggml_metal_t ctx, const struct ggml_cgraph * gf) {
++    if (!ggml_metal_trust_sched_on()) {
++        return false;
++    }
++    for (int i = 0; i < 2; ++i) {
++        if (ctx->opt_gf[i] == gf && ctx->opt_nodes[i] == gf->nodes) {
++            return true;
++        }
++    }
++    return false;
++}
++
+ // swap the active pre-encode state with the parked one
+ static void ggml_metal_preenc_swap_park(ggml_metal_t ctx) {
+     id<MTLCommandBuffer>  cb       = ctx->pre_cb;      ctx->pre_cb      = ctx->pre_park.cb;       ctx->pre_park.cb       = cb;
+@@ -977,7 +1034,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+     }
+     if (ctx->pre_cb) {
+         if (preenc && ctx->pre_gf == gf && ctx->pre_nodes == gf->nodes && ctx->pre_n_nodes == gf->n_nodes && ctx->pre_gen == ctx->graph_gen &&
+-            ggml_metal_snap_same(ctx, gf)) {
++            (ggml_metal_sched_graph(ctx, gf) || ggml_metal_snap_same(ctx, gf))) {
+             id<MTLCommandBuffer> cb = ctx->pre_cb;
+             ctx->pre_cb = nil;
+             if (ctx->pre_hits++ == 0) {
+@@ -1197,6 +1254,14 @@ void ggml_metal_graph_optimize(ggml_metal_t ctx, struct ggml_cgraph * gf) {
+     ggml_metal_preenc_drop_park(ctx);
+     ctx->graph_gen++;
+ 
++    // remember the graph as scheduler-split (GGML_METAL_TRUST_SCHED, see ggml_metal_sched_graph)
++    if (ctx->opt_gf[0] != gf) {
++        ctx->opt_gf[1]    = ctx->opt_gf[0];
++        ctx->opt_nodes[1] = ctx->opt_nodes[0];
++        ctx->opt_gf[0]    = gf;
++    }
++    ctx->opt_nodes[0] = gf->nodes;
++
+     if (ctx->use_graph_optimize) {
+         ggml_graph_optimize(gf);
+     }
+-- 
+2.54.0 (Apple Git-157)
+

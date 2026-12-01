@@ -1,0 +1,217 @@
+From 3b7b7112d773a20f064d5b632f95e081199aa802 Mon Sep 17 00:00:00 2001
+From: Wai Chung <351198037+ternii-ai@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 12:00:04 +0000
+Subject: [PATCH 31/44] ggml-metal: hyper-connection pre in the Q8_0 hc_gate
+ mat-vec store
+
+GGML_METAL_MV_HCPRE (on by default, =0 turns it off; needs
+GGML_METAL_MV_EPI). In Qwen3.8-Flash-Next every hyper-connection mix ends
+with hc_gate = W_up (Q8_0, 320 -> 4*n_embd) * lo followed by the gated
+DSV4_HC_PRE, which mixes the 4 streams of each column with
+sigmoid(gate). A dedicated Q8_0 mat-vec instance with 4 rows per
+threadgroup takes the 4 gate rows of one column (rows c, c + n_embd,
+c + 2*n_embd, c + 3*n_embd) and computes kernel_dsv4_hc_pre_gated_f32 for
+that column in its store; hc_gate itself is never written. The per-row
+dot products and their reduction do not depend on the rows per
+threadgroup, so the gates are bit-identical; the HC pre expression is
+the stock kernel's. One barrier and one dispatch less per mix: 88 per
+180B decode token.
+
+The output may not overlap the mixed streams or the mat-vec input (an
+in-place reuse of the freed input at the same address would be read by
+other threadgroups while it is written - found by the LP gate).
+---
+ ggml/src/ggml-metal/ggml-metal-device.cpp |  7 ++++
+ ggml/src/ggml-metal/ggml-metal-fusion.cpp | 19 +++++++++++
+ ggml/src/ggml-metal/ggml-metal-ops.cpp    |  9 ++++-
+ ggml/src/ggml-metal/kernels/mul_mv.metal  | 41 +++++++++++++++++++++--
+ 4 files changed, 72 insertions(+), 4 deletions(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index 86e85a12b..8d6e6e0e0 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -1248,6 +1248,13 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_epi(ggml_
+     const int16_t r2 = (int16_t) (ne12 / ne02);
+     const int16_t r3 = (int16_t) (ne13 / ne03);
+ 
++    if (epi0 == 5) {
++        // HCPRE epilogue: 4 rows per threadgroup
++        GGML_ASSERT(tsrc0 == GGML_TYPE_Q8_0);
++        suffix = "_r4";
++        nr0  = 4;
++        smem = 32*sizeof(float)*4;
++    }
+     snprintf(base, 256, "kernel_mul_mv_%s_%s%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
+     snprintf(name, 256, "%s_nsg=%d_ne12=%d_r2=%d_r3=%d_split=%d", base, nsg, ne12, r2, r3, split);
+     if (epi0 || epi1 || epi2) {
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.cpp b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+index 3b927dee6..3d3985e43 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+@@ -731,6 +731,20 @@ static const ggml_tensor * ggml_metal_mv_epi_strip(const ggml_tensor * t) {
+ // *operand = the other input of an ADD / MUL
+ int ggml_metal_fusion_mv_epi_code(const struct ggml_tensor * node, const struct ggml_tensor * prev, const struct ggml_tensor ** operand) {
+     *operand = nullptr;
++    if (node->op == GGML_OP_DSV4_HC_PRE) {
++        // gated HC pre of a Q8_0 mat-vec's 4*n_embd gates (GGML_METAL_MV_HCPRE)
++        static int on = -1;
++        if (on < 0) { const char * e = getenv("GGML_METAL_MV_HCPRE"); on = e ? atoi(e) != 0 : 1; }
++        const ggml_tensor * x = node->src[0];
++        if (!on || prev->op != GGML_OP_MUL_MAT || prev->src[0]->type != GGML_TYPE_Q8_0 || ggml_get_op_params_i32(node, 1) == 0 ||
++            ggml_metal_mv_epi_strip(node->src[1]) != prev || !x || x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) ||
++            x->ne[1] != 4 || x->ne[0]*4 != prev->ne[0] || node->type != GGML_TYPE_F32 || !ggml_is_contiguous(node) ||
++            node->ne[0] != x->ne[0]) {
++            return 0;
++        }
++        *operand = x;
++        return 5;
++    }
+     if (node->type != GGML_TYPE_F32 || !ggml_is_contiguous(node) || ggml_nelements(node) != ggml_nelements(prev)) {
+         return 0;
+     }
+@@ -838,6 +852,9 @@ static bool ggml_metal_fusion_check_mv_epi(
+         if (ggml_metal_fusion_overlap(out, s1)) {
+             return false;
+         }
++        if (out->op == GGML_OP_DSV4_HC_PRE && ggml_metal_fusion_overlap(out, out->src[0])) {
++            return false;
++        }
+     }
+ 
+     return true;
+@@ -868,6 +885,7 @@ static const std::vector<ggml_op> ops_mv_mul        = { GGML_OP_MUL_MAT, GGML_OP
+ static const std::vector<ggml_op> ops_mv_scale      = { GGML_OP_MUL_MAT, GGML_OP_SCALE };
+ static const std::vector<ggml_op> ops_mv_silu       = { GGML_OP_MUL_MAT, GGML_OP_UNARY };
+ static const std::vector<ggml_op> ops_mv_scale_silu = { GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_UNARY };
++static const std::vector<ggml_op> ops_mv_hcpre      = { GGML_OP_MUL_MAT, GGML_OP_DSV4_HC_PRE };
+ static const std::vector<ggml_op> ops_mv_unary_scale = { GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_SCALE };
+ static const std::vector<ggml_op> ops_mv_scale_unary_scale = { GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE };
+ 
+@@ -935,6 +953,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
+     { GGML_METAL_FUSION_MV_EPI,         ops_mv_scale,               {},     true,  ggml_metal_fusion_check_mv_epi },
+     { GGML_METAL_FUSION_MV_EPI,         ops_mv_silu,                {},     true,  ggml_metal_fusion_check_mv_epi },
+     { GGML_METAL_FUSION_MV_EPI,         ops_mv_scale_silu,          {},     true,  ggml_metal_fusion_check_mv_epi },
++    { GGML_METAL_FUSION_MV_EPI,         ops_mv_hcpre,               {},     true,  ggml_metal_fusion_check_mv_epi },
+     { GGML_METAL_FUSION_MV_EPI,         ops_mv_unary_scale,         {},     true,  ggml_metal_fusion_check_mv_epi },
+     { GGML_METAL_FUSION_MV_EPI,         ops_mv_scale_unary_scale,   {},     true,  ggml_metal_fusion_check_mv_epi },
+     { GGML_METAL_FUSION_MUL_MAT_ADD,    ops_mul_mat_add,            {},     false, ggml_metal_fusion_check_mul_mat_add },
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 364d1e761..e76de63cd 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -2669,6 +2669,9 @@ static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
+                         epi_b2 = ggml_get_op_params_f32(ctx->node(idx + j), 1);
+                     }
+                 }
++                if (epi[j - 1] == 5) {
++                    epi_s = ggml_get_op_params_f32(ctx->node(idx + j), 0); // HC pre scale
++                }
+             }
+             out = ctx->node(idx + nf - 1);
+             ctx->count_fusions(f);
+@@ -2705,7 +2708,7 @@ static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
+         /*.r3   =*/ r3,
+         /*.epi_s  =*/ epi_s,
+         /*.epi_b  =*/ epi_b,
+-        /*.epi_os =*/ epi_opnd ? (ggml_nelements(epi_opnd) == 1 ? 0 : 1) : 0,
++        /*.epi_os =*/ epi[0] == 5 ? (int32_t) out->ne[0] : (epi_opnd ? (ggml_nelements(epi_opnd) == 1 ? 0 : 1) : 0),
+         /*.epi_z  =*/ 0u,
+         /*.epi_s2 =*/ epi_s2,
+         /*.epi_b2 =*/ epi_b2,
+@@ -2725,6 +2728,10 @@ static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
+ 
+     ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
+ 
++    if (epi[0] == 5) {
++        // HCPRE: one threadgroup per output column (its 4 gate rows)
++        ggml_metal_encoder_dispatch_threadgroups(enc, out->ne[0], ne11, ne12*ne13, 32, nsg, 1);
++    } else
+     if (op->src[0]->type == GGML_TYPE_F32 ||
+         op->src[0]->type == GGML_TYPE_F16 ||
+         op->src[0]->type == GGML_TYPE_BF16 ||
+diff --git a/ggml/src/ggml-metal/kernels/mul_mv.metal b/ggml/src/ggml-metal/kernels/mul_mv.metal
+index 17eb7a9b3..07bb7751b 100644
+--- a/ggml/src/ggml-metal/kernels/mul_mv.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mv.metal
+@@ -228,6 +228,7 @@ constant bool  FC_mul_mv_epi_on = is_function_constant_defined(FC_mul_mv_epi0);
+ #define MV_EPI_SCALE 3 // s*v + b    (kernel_unary OP_UNARY_NUM_SCALE)
+ #define MV_EPI_SILU  4 // v/(1 + exp(-v)) (kernel_unary OP_UNARY_NUM_SILU)
+ #define MV_EPI_SIGM  6 // 1/(1 + exp(-v)) (kernel_unary OP_UNARY_NUM_SIGMOID)
++#define MV_EPI_HCPRE 5 // (Q8_0, 4 rows per threadgroup = the 4 hyper-connection gates of one column) kernel_dsv4_hc_pre_gated_f32
+ 
+ template<typename args_t>
+ static inline float mv_epi_one(short op, float v, int i, args_t args, device const char * src2, bool second_scale) {
+@@ -733,7 +734,8 @@ void kernel_mul_mv_q8_0_f32_impl_epi(
+ 
+     const int nb = args.ne00/QK8_0;
+ 
+-    const int r0 = tgpig.x*NR0;
++    const bool hcpre = FC_mul_mv_epi_on && FC_mul_mv_epi0 == MV_EPI_HCPRE;
++    const int r0 = hcpre ? (int) tgpig.x : tgpig.x*NR0;
+     const int r1 = tgpig.y;
+     const int im = tgpig.z;
+ 
+@@ -746,10 +748,11 @@ void kernel_mul_mv_q8_0_f32_impl_epi(
+   //device const block_q8_0 * x = (device const block_q8_0 *) (src0 + offset0);
+     device const float      * y = (device const float      *) (src1 + offset1);
+ 
+-    // pointers to src0 rows
++    // pointers to src0 rows (HCPRE: rows r0 + row*n_embd, the gates of column r0 in the 4 streams)
+     device const block_q8_0 * ax[NR0];
+     FOR_UNROLL (short row = 0; row < NR0; ++row) {
+-        const uint64_t offset0 = (r0 + row)*args.nb01 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
++        const int rr = hcpre ? r0 + row*args.epi_os : r0 + row;
++        const uint64_t offset0 = (uint64_t) rr*args.nb01 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
+ 
+         ax[row] = (device const block_q8_0 *) ((device char *) src0 + offset0);
+     }
+@@ -813,6 +816,23 @@ void kernel_mul_mv_q8_0_f32_impl_epi(
+ 
+         threadgroup_barrier(mem_flags::mem_threadgroup);
+ 
++        if (hcpre) {
++            // kernel_dsv4_hc_pre_gated_f32 for column r0: the gates are this threadgroup's rows; src2 = the 4 normalized streams
++            float g4[NR0];
++            for (short row = 0; row < NR0; ++row) {
++                g4[row] = simd_sum(shmem_f32[row][tiisg]);
++            }
++            if (tiisg == 0 && sgitg == 0 && r0 < args.epi_os) {
++                device const float * xs = (device const float *) src2 + (uint64_t) r1*NR0*args.epi_os;
++                float result = 0.0f;
++                FOR_UNROLL (short ih = 0; ih < NR0; ++ih) {
++                    const float g  = 1.0f/(1.0f + exp(-g4[ih]));
++                    const float xv = xs[ih*args.epi_os + r0];
++                    result = fma(xv, g, result);
++                }
++                ((device float *) dst)[(uint64_t) r1*args.epi_os + r0] = args.epi_s*result;
++            }
++        } else
+         for (short row = 0; row < NR0 && r0 + row < args.ne01; ++row) {
+             float tot = simd_sum(shmem_f32[row][tiisg]);
+ 
+@@ -838,6 +858,21 @@ void kernel_mul_mv_q8_0_f32_impl(
+     kernel_mul_mv_q8_0_f32_impl_epi<NR0, args_t>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg, nullptr);
+ }
+ 
++// 4 rows per threadgroup for the HCPRE epilogue (per-row arithmetic does not depend on the row count)
++[[host_name("kernel_mul_mv_q8_0_f32_r4")]]
++kernel void kernel_mul_mv_q8_0_f32_r4(
++        constant ggml_metal_kargs_mul_mv & args,
++        device const char * src0,
++        device const char * src1,
++        device       char * dst,
++        device const char * src2 [[buffer(4)]],
++        threadgroup  char * shmem [[threadgroup(0)]],
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        ushort tiisg[[thread_index_in_simdgroup]],
++        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
++    kernel_mul_mv_q8_0_f32_impl_epi<4, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg, src2);
++}
++
+ [[host_name("kernel_mul_mv_q8_0_f32")]]
+ kernel void kernel_mul_mv_q8_0_f32(
+         constant ggml_metal_kargs_mul_mv & args,
+-- 
+2.54.0 (Apple Git-157)
+

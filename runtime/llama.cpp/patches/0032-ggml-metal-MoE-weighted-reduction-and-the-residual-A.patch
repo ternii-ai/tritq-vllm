@@ -1,0 +1,639 @@
+From 4da25110b2c416d0218959e6a1866c8db2a89f0f Mon Sep 17 00:00:00 2001
+From: Wai Chung <351198037+ternii-ai@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 12:00:05 +0000
+Subject: [PATCH 32/44] ggml-metal: MoE weighted reduction and the residual
+ ADDs in one kernel
+
+GGML_METAL_MOE_TAIL (on by default, =0 turns it off). The MoE output
+MUL (experts * weights), its k expert views and k-1 ADDs, plus the one
+or two ADDs that follow (shared expert, residual), run as one kernel:
+  35B : MOE_REDUCE + ADD chain (2)        -> 1 dispatch, 1 barrier less
+  180B: MUL + ADD chain (7) + (2) + ADD   -> 1 dispatch, 3 barriers less
+(per MoE layer).
+
+The kernel replays the unfused kernels stage by stage with an opaque
+value between stages: up to 8 experts the fma loop of
+kernel_moe_reduce_f32 with one column per thread (as that kernel runs;
+four columns per thread compile to a different chain and differ in the
+last bit), above 8 experts the MUL kernel's rounded products summed in
+kernel_bin_fuse chains of at most 7 views; then the residual ADDs as one
+float4 kernel_bin_fuse chain. A graph_optimize pass moves the reduction
+next to the ADD that consumes it (down to it when the ADD's other input
+is produced later, else the ADD up). The group alloc deps keep the
+inputs alive to its last node.
+
+Byte-identical on standalone graphs (8 experts + 2 ADDs, 10 experts +
+1 ADD, 1-7 tokens) and on the LP gate.
+The alloc deps of a matched MoE tail are added only when the raw nodes
+are a real tail (ggml_metal_fusion_moe_tail_info), not on an op-only
+match.
+---
+ ggml/src/ggml-metal/ggml-metal-common.cpp |  69 ++++++++
+ ggml/src/ggml-metal/ggml-metal-device.cpp |  22 +++
+ ggml/src/ggml-metal/ggml-metal-device.h   |   1 +
+ ggml/src/ggml-metal/ggml-metal-fusion.cpp | 194 ++++++++++++++++++++++
+ ggml/src/ggml-metal/ggml-metal-fusion.h   |   6 +
+ ggml/src/ggml-metal/ggml-metal-impl.h     |   7 +
+ ggml/src/ggml-metal/ggml-metal-ops.cpp    |  54 ++++++
+ ggml/src/ggml-metal/ggml-metal-ops.h      |   1 +
+ ggml/src/ggml-metal/kernels/argsort.metal |  91 ++++++++++
+ 9 files changed, 445 insertions(+)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-common.cpp b/ggml/src/ggml-metal/ggml-metal-common.cpp
+index 7d922a578..e4c0ae890 100644
+--- a/ggml/src/ggml-metal/ggml-metal-common.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-common.cpp
+@@ -755,11 +755,80 @@ static void ggml_metal_graph_mv_pull(ggml_cgraph * gf) {
+     for (int i = 0; i < n; ++i) gf->nodes[i] = nodes[i];
+ }
+ 
++// (GGML_METAL_MOE_TAIL) move a MoE weighted reduction (MUL, k VIEWs, k-1 ADDs) next to the ADD that consumes its
++// result, so that the fusion table can run the reduction and the residual adds in one kernel: if the ADD's other input is produced
++// after the reduction, the reduction moves down to right before the ADD, otherwise the ADD moves up behind it. Data dependencies are
++// kept, so the values are unchanged. Row counts are not read.
++static int mv_use_count(const ggml_cgraph * gf, const ggml_tensor * t) {
++    const size_t h = ggml_hash_find(&gf->visited_hash_set, t);
++    if (h == GGML_HASHSET_FULL || !ggml_bitset_get(gf->visited_hash_set.used, h)) return -1;
++    return gf->use_counts[h];
++}
++
++static void ggml_metal_graph_moe_pull(ggml_cgraph * gf) {
++    const int n = gf->n_nodes;
++    std::vector<ggml_tensor *> nodes(gf->nodes, gf->nodes + n);
++    for (int i = 0; i < n; ++i) {
++        ggml_tensor * mul = nodes[i];
++        if (mul->op != GGML_OP_MUL || mul->type != GGML_TYPE_F32) continue;
++        int k = 0;
++        while (i + 1 + k < n && nodes[i + 1 + k]->op == GGML_OP_VIEW && nodes[i + 1 + k]->view_src == mul) k++;
++        if (k < 2 || k > 10 || i + 2*k > n) continue;
++        bool ok = true;
++        for (int q = 1; q < k && ok; ++q) ok = nodes[i + k + q]->op == GGML_OP_ADD;
++        if (!ok) continue;
++        const int j = i + 2*k - 1;               // moe_out
++        ggml_tensor * out = nodes[j];
++        if (mv_use_count(gf, out) != 1 || (out->flags & GGML_TENSOR_FLAG_OUTPUT)) continue;
++        int c = -1;
++        for (int q = j + 1; q < n && q < j + 256; ++q) {
++            const ggml_tensor * t = nodes[q];
++            if (t->src[0] == out || t->src[1] == out || t->src[2] == out) { c = q; break; }
++        }
++        if (c < 0 || c == j + 1) continue;
++        ggml_tensor * cn = nodes[c];
++        if (cn->op != GGML_OP_ADD || cn->type != GGML_TYPE_F32 || (cn->flags & (0x1Fu << 24))) continue;
++        const ggml_tensor * o = cn->src[0] == out ? cn->src[1] : cn->src[0];
++        int po = -1;
++        for (int q = 0; q < n; ++q) if (nodes[q] == o) { po = q; break; }
++        if (po >= c) continue;
++        // nothing between may write what the moved nodes read
++        const auto & writes_into = [&](int a, int b, const std::vector<const ggml_tensor *> & reads) {
++            for (int q = a; q < b; ++q) {
++                const ggml_tensor * t = nodes[q];
++                if (ggml_op_is_empty(t->op)) continue;
++                const ggml_tensor * rt = mv_pull_root(t);
++                for (const ggml_tensor * r : reads) if (r && (r == t || mv_pull_root(r) == rt)) return true;
++            }
++            return false;
++        };
++        if (po > i) {
++            // push the reduction group down
++            if (writes_into(j + 1, c, { mul->src[0], mul->src[1] })) continue;
++            std::vector<ggml_tensor *> grp(nodes.begin() + i, nodes.begin() + j + 1);
++            nodes.erase(nodes.begin() + i, nodes.begin() + j + 1);
++            const int cpos = c - (int) grp.size();
++            nodes.insert(nodes.begin() + cpos, grp.begin(), grp.end());
++            i = cpos + (int) grp.size(); // the ADD; continue after it
++        } else {
++            // pull the ADD up behind the reduction
++            if (writes_into(j + 1, c, { o })) continue;
++            nodes.erase(nodes.begin() + c);
++            nodes.insert(nodes.begin() + j + 1, cn);
++            i = j + 1;
++        }
++    }
++    for (int i = 0; i < n; ++i) gf->nodes[i] = nodes[i];
++}
++
+ // node moves that make fusable groups contiguous; must run before the fusion alloc deps are collected
+ void ggml_graph_optimize_prepass(ggml_cgraph * gf) {
+     if (ggml_metal_fusion_mv_epi_enabled()) {
+         ggml_metal_graph_mv_pull(gf);
+     }
++    if (ggml_metal_fusion_moe_tail_enabled()) {
++        ggml_metal_graph_moe_pull(gf);
++    }
+ }
+ 
+ void ggml_graph_optimize(ggml_cgraph * gf) {
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index 8d6e6e0e0..88f37f00c 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -1855,6 +1855,28 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_reduce(ggml_
+     return res;
+ }
+ 
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_tail(ggml_metal_library_t lib, int32_t n_expert_used, bool exact, int32_t n_add) {
++    char base[256];
++    char name[256];
++
++    snprintf(base, 256, "kernel_moe_tail_f32");
++    snprintf(name, 256, "%s_n_expert_used=%d_exact=%d_n_add=%d", base, n_expert_used, exact ? 1 : 0, n_add);
++
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        ggml_metal_cv_t cv = ggml_metal_cv_init();
++        ggml_metal_cv_set_int32(cv, n_expert_used, FC_MOE_REDUCE + 0);
++        ggml_metal_cv_set_bool (cv, exact,         FC_MOE_REDUCE + 1);
++        ggml_metal_cv_set_int32(cv, n_add,         FC_MOE_REDUCE + 2);
++
++        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
++
++        ggml_metal_cv_free(cv);
++    }
++
++    return res;
++}
++
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_pad(
+         ggml_metal_library_t lib,
+         const struct ggml_tensor * op,
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index 4d0912325..cb394c234 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -162,6 +162,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_rad
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_merge       (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_topk_moe          (ggml_metal_library_t lib, int32_t n_expert, int32_t top_k, bool with_norm);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_reduce        (ggml_metal_library_t lib, int32_t n_expert_used);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_tail(ggml_metal_library_t lib, int32_t n_expert_used, bool exact, int32_t n_add);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bin               (ggml_metal_library_t lib, const struct ggml_tensor * op, int32_t n_fuse);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bin_one           (ggml_metal_library_t lib, enum ggml_op op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_l2_norm           (ggml_metal_library_t lib, const struct ggml_tensor * op);
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.cpp b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+index 3d3985e43..c498d0a45 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+@@ -861,6 +861,148 @@ static bool ggml_metal_fusion_check_mv_epi(
+ }
+ 
+ 
++// ---- MoE tail ------------------------------------------
++
++#define GGML_METAL_MOE_TAIL_MAX_EXPERTS 10
++
++bool ggml_metal_fusion_moe_tail_enabled(void) {
++    static int on = -1;
++    if (on < 0) { const char * e = getenv("GGML_METAL_MOE_TAIL"); on = e ? atoi(e) != 0 : 1; }
++    return on;
++}
++
++static std::vector<ggml_op> ggml_metal_moe_tail_ops(int k, int t) {
++    std::vector<ggml_op> v = { GGML_OP_MUL };
++    for (int i = 0; i < k; ++i) v.push_back(GGML_OP_VIEW);
++    for (int i = 0; i < k - 1 + t; ++i) v.push_back(GGML_OP_ADD);
++    return v;
++}
++
++// raw nodes [node_idx, node_idx + n_raw): MUL, k VIEWs of it, the k-1 ADDs summing the views left to right, then t ADDs, each adding
++// one f32 tensor of the output's shape to the running sum
++bool ggml_metal_fusion_moe_tail_info(const ggml_cgraph * gf, int node_idx, int n_raw,
++        const ggml_tensor ** experts_out, const ggml_tensor ** weights_out, const ggml_tensor ** adds, int * n_expert, int * n_add) {
++    if (node_idx < 0 || node_idx + n_raw > gf->n_nodes || n_raw < 4) {
++        return false;
++    }
++    const ggml_tensor * mul = gf->nodes[node_idx];
++    if (mul->op != GGML_OP_MUL || mul->type != GGML_TYPE_F32) {
++        return false;
++    }
++    int k = 0;
++    while (node_idx + 1 + k < gf->n_nodes && gf->nodes[node_idx + 1 + k]->op == GGML_OP_VIEW) {
++        k++;
++    }
++    const int t = n_raw - 1 - k - (k - 1);
++    if (k < 2 || k > GGML_METAL_MOE_TAIL_MAX_EXPERTS || t < 1 || t > 2) {
++        return false;
++    }
++    for (int i = 1 + k; i < n_raw; ++i) {
++        if (gf->nodes[node_idx + i]->op != GGML_OP_ADD) {
++            return false;
++        }
++    }
++    const ggml_tensor * experts = mul->src[0];
++    const ggml_tensor * weights = mul->src[1];
++    const ggml_tensor * dst     = gf->nodes[node_idx + n_raw - 1];
++    if (experts->type != GGML_TYPE_F32 || weights->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
++        return false;
++    }
++    const int64_t n_embd   = experts->ne[0];
++    const int64_t n_tokens = experts->ne[2];
++    if (n_embd <= 0 || n_embd % 4 != 0 || experts->ne[1] != k || experts->ne[3] != 1 ||
++        weights->ne[0] != 1 || weights->ne[1] != k || weights->ne[2] != n_tokens || weights->ne[3] != 1 ||
++        dst->ne[0] != n_embd || dst->ne[1] != n_tokens || dst->ne[2] != 1 || dst->ne[3] != 1) {
++        return false;
++    }
++    if (!ggml_is_contiguous(experts) || !ggml_is_contiguous(weights) || !ggml_is_contiguous(dst) ||
++        !ggml_are_same_shape(mul, experts) || mul->src[1] != weights) {
++        return false;
++    }
++    for (int i = 1; i <= k; ++i) {
++        const ggml_tensor * view = gf->nodes[node_idx + i];
++        if (view->view_src != mul || view->src[0] != mul || view->view_offs != (size_t) (i - 1) * mul->nb[1] ||
++            view->ne[0] != n_embd || view->ne[1] != n_tokens || view->nb[1] != mul->nb[2]) {
++            return false;
++        }
++    }
++    const ggml_tensor * prev = nullptr;
++    for (int j = 1; j < k; ++j) {
++        const ggml_tensor * add = gf->nodes[node_idx + k + j];
++        const ggml_tensor * lhs = j == 1 ? gf->nodes[node_idx + 1] : prev;
++        const ggml_tensor * rhs = gf->nodes[node_idx + j + 1];
++        if (add->src[0] != lhs || add->src[1] != rhs) {
++            return false;
++        }
++        prev = add;
++    }
++    for (int j = 0; j < t; ++j) {
++        const ggml_tensor * add = gf->nodes[node_idx + 2*k + j];
++        if ((add->src[0] == prev) == (add->src[1] == prev)) {
++            return false;
++        }
++        const ggml_tensor * o = add->src[0] == prev ? add->src[1] : add->src[0];
++        if (o->type != GGML_TYPE_F32 || !ggml_is_contiguous(o) || !ggml_are_same_shape(o, dst) || !ggml_are_same_shape(add, dst)) {
++            return false;
++        }
++        adds[j] = o;
++        prev = add;
++    }
++    if (t == 2 && (adds[0]->nb[1] != adds[1]->nb[1] || !ggml_are_same_shape(adds[0], adds[1]))) {
++        return false;
++    }
++    if (k <= 8 && n_embd % 256 != 0) {
++        return false; // fma mode: 256-column tiles of 64 float4s
++    }
++    int raw_idxs[2*GGML_METAL_MOE_TAIL_MAX_EXPERTS + 2];
++    std::vector<ggml_op> ops = ggml_metal_moe_tail_ops(k, t);
++    for (int i = 0; i < n_raw; ++i) raw_idxs[i] = node_idx + i;
++    const int outputs[1] = { node_idx + n_raw - 1 };
++    if (!ggml_can_fuse_subgraph_ext(gf, raw_idxs, n_raw, ops.data(), outputs, 1)) {
++        return false;
++    }
++    *experts_out = experts;
++    *weights_out = weights;
++    *n_expert    = k;
++    *n_add       = t;
++    return true;
++}
++
++static bool ggml_metal_fusion_check_moe_tail(
++        const ggml_metal_fusion       * fusion,
++        const ggml_tensor * const     * nodes,
++        const ggml_cgraph             * gf,
++        const int                     * node_idxs,
++              int                       idx,
++              ggml_metal_fusion_mode    mode) {
++    GGML_UNUSED(nodes);
++    if (!ggml_metal_fusion_moe_tail_enabled()) {
++        return false;
++    }
++    const int n_raw = (int) fusion->ops_all.size();
++    // the group's non-empty nodes must be raw-contiguous (only the VIEWs in between)
++    if (node_idxs[idx + (int) fusion->ops.size() - 1] != node_idxs[idx] + n_raw - 1) {
++        return false;
++    }
++    const ggml_tensor * e = nullptr; const ggml_tensor * w = nullptr; const ggml_tensor * a[2] = {nullptr, nullptr};
++    int k = 0, t = 0;
++    if (!ggml_metal_fusion_moe_tail_info(gf, node_idxs[idx], n_raw, &e, &w, a, &k, &t)) {
++        return false;
++    }
++    if (mode == GGML_METAL_FUSION_FULL) {
++        const ggml_tensor * dst = gf->nodes[node_idxs[idx] + n_raw - 1];
++        if (!e->data || !w->data || !dst->data) {
++            return false;
++        }
++        // other threads read the experts and weights of other columns: the output may share no byte with them
++        if (ggml_metal_fusion_overlap(dst, e) || ggml_metal_fusion_overlap(dst, w)) {
++            return false;
++        }
++    }
++    return true;
++}
++
++
+ // ---- patterns ------------------------------------------------------------
+ 
+ static const std::vector<ggml_op> ops_norm_mul         = { GGML_OP_NORM, GGML_OP_MUL };
+@@ -880,6 +1022,25 @@ static const std::vector<ggml_op> ops_snake = { GGML_OP_MUL, GGML_OP_SIN, GGML_O
+ 
+ static const std::vector<ggml_op> ops_gdn_cache = { GGML_OP_GATED_DELTA_NET, GGML_OP_CPY };
+ 
++static const std::vector<ggml_op> ops_moe_tail_2_1 = ggml_metal_moe_tail_ops(2, 1);
++static const std::vector<ggml_op> ops_moe_tail_2_2 = ggml_metal_moe_tail_ops(2, 2);
++static const std::vector<ggml_op> ops_moe_tail_3_1 = ggml_metal_moe_tail_ops(3, 1);
++static const std::vector<ggml_op> ops_moe_tail_3_2 = ggml_metal_moe_tail_ops(3, 2);
++static const std::vector<ggml_op> ops_moe_tail_4_1 = ggml_metal_moe_tail_ops(4, 1);
++static const std::vector<ggml_op> ops_moe_tail_4_2 = ggml_metal_moe_tail_ops(4, 2);
++static const std::vector<ggml_op> ops_moe_tail_5_1 = ggml_metal_moe_tail_ops(5, 1);
++static const std::vector<ggml_op> ops_moe_tail_5_2 = ggml_metal_moe_tail_ops(5, 2);
++static const std::vector<ggml_op> ops_moe_tail_6_1 = ggml_metal_moe_tail_ops(6, 1);
++static const std::vector<ggml_op> ops_moe_tail_6_2 = ggml_metal_moe_tail_ops(6, 2);
++static const std::vector<ggml_op> ops_moe_tail_7_1 = ggml_metal_moe_tail_ops(7, 1);
++static const std::vector<ggml_op> ops_moe_tail_7_2 = ggml_metal_moe_tail_ops(7, 2);
++static const std::vector<ggml_op> ops_moe_tail_8_1 = ggml_metal_moe_tail_ops(8, 1);
++static const std::vector<ggml_op> ops_moe_tail_8_2 = ggml_metal_moe_tail_ops(8, 2);
++static const std::vector<ggml_op> ops_moe_tail_9_1 = ggml_metal_moe_tail_ops(9, 1);
++static const std::vector<ggml_op> ops_moe_tail_9_2 = ggml_metal_moe_tail_ops(9, 2);
++static const std::vector<ggml_op> ops_moe_tail_10_1 = ggml_metal_moe_tail_ops(10, 1);
++static const std::vector<ggml_op> ops_moe_tail_10_2 = ggml_metal_moe_tail_ops(10, 2);
++
+ static const std::vector<ggml_op> ops_mv_add        = { GGML_OP_MUL_MAT, GGML_OP_ADD };
+ static const std::vector<ggml_op> ops_mv_mul        = { GGML_OP_MUL_MAT, GGML_OP_MUL };
+ static const std::vector<ggml_op> ops_mv_scale      = { GGML_OP_MUL_MAT, GGML_OP_SCALE };
+@@ -948,6 +1109,24 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
+     { GGML_METAL_FUSION_MOE_REDUCE,     ops_moe_reduce_7,           {},     true,  ggml_metal_fusion_check_moe_reduce },
+     { GGML_METAL_FUSION_MOE_REDUCE,     ops_moe_reduce_8,           {},     true,  ggml_metal_fusion_check_moe_reduce },
+     { GGML_METAL_FUSION_SSM_CONV_SILU,  ops_ssm_conv_silu,          {},     false, ggml_metal_fusion_check_ssm_conv_silu },
++    { GGML_METAL_FUSION_MOE_TAIL,       ops_moe_tail_2_1,         {},     true,  ggml_metal_fusion_check_moe_tail },
++    { GGML_METAL_FUSION_MOE_TAIL,       ops_moe_tail_2_2,         {},     true,  ggml_metal_fusion_check_moe_tail },
++    { GGML_METAL_FUSION_MOE_TAIL,       ops_moe_tail_3_1,         {},     true,  ggml_metal_fusion_check_moe_tail },
++    { GGML_METAL_FUSION_MOE_TAIL,       ops_moe_tail_3_2,         {},     true,  ggml_metal_fusion_check_moe_tail },
++    { GGML_METAL_FUSION_MOE_TAIL,       ops_moe_tail_4_1,         {},     true,  ggml_metal_fusion_check_moe_tail },
++    { GGML_METAL_FUSION_MOE_TAIL,       ops_moe_tail_4_2,         {},     true,  ggml_metal_fusion_check_moe_tail },
++    { GGML_METAL_FUSION_MOE_TAIL,       ops_moe_tail_5_1,         {},     true,  ggml_metal_fusion_check_moe_tail },
++    { GGML_METAL_FUSION_MOE_TAIL,       ops_moe_tail_5_2,         {},     true,  ggml_metal_fusion_check_moe_tail },
++    { GGML_METAL_FUSION_MOE_TAIL,       ops_moe_tail_6_1,         {},     true,  ggml_metal_fusion_check_moe_tail },
++    { GGML_METAL_FUSION_MOE_TAIL,       ops_moe_tail_6_2,         {},     true,  ggml_metal_fusion_check_moe_tail },
++    { GGML_METAL_FUSION_MOE_TAIL,       ops_moe_tail_7_1,         {},     true,  ggml_metal_fusion_check_moe_tail },
++    { GGML_METAL_FUSION_MOE_TAIL,       ops_moe_tail_7_2,         {},     true,  ggml_metal_fusion_check_moe_tail },
++    { GGML_METAL_FUSION_MOE_TAIL,       ops_moe_tail_8_1,         {},     true,  ggml_metal_fusion_check_moe_tail },
++    { GGML_METAL_FUSION_MOE_TAIL,       ops_moe_tail_8_2,         {},     true,  ggml_metal_fusion_check_moe_tail },
++    { GGML_METAL_FUSION_MOE_TAIL,       ops_moe_tail_9_1,         {},     true,  ggml_metal_fusion_check_moe_tail },
++    { GGML_METAL_FUSION_MOE_TAIL,       ops_moe_tail_9_2,         {},     true,  ggml_metal_fusion_check_moe_tail },
++    { GGML_METAL_FUSION_MOE_TAIL,       ops_moe_tail_10_1,         {},     true,  ggml_metal_fusion_check_moe_tail },
++    { GGML_METAL_FUSION_MOE_TAIL,       ops_moe_tail_10_2,         {},     true,  ggml_metal_fusion_check_moe_tail },
+     { GGML_METAL_FUSION_MV_EPI,         ops_mv_add,                 {},     true,  ggml_metal_fusion_check_mv_epi },
+     { GGML_METAL_FUSION_MV_EPI,         ops_mv_mul,                 {},     true,  ggml_metal_fusion_check_mv_epi },
+     { GGML_METAL_FUSION_MV_EPI,         ops_mv_scale,               {},     true,  ggml_metal_fusion_check_mv_epi },
+@@ -1048,7 +1227,18 @@ void ggml_metal_fusion_add_alloc_deps(
+             if (fusion.id == GGML_METAL_FUSION_MV_EPI) {
+                 continue;
+             }
++            if (fusion.id == GGML_METAL_FUSION_MOE_TAIL && !ggml_metal_fusion_moe_tail_enabled()) {
++                continue;
++            }
+             if (ggml_metal_fusion_match_raw_pattern(gf, i, fusion.ops_all)) {
++                // an op-only match must also be the real data flow of the group
++                if (fusion.id == GGML_METAL_FUSION_MOE_TAIL) {
++                    const ggml_tensor * e = nullptr; const ggml_tensor * w = nullptr; const ggml_tensor * a[2] = {nullptr, nullptr};
++                    int k = 0, t = 0;
++                    if (!ggml_metal_fusion_moe_tail_info(gf, i, (int) fusion.ops_all.size(), &e, &w, a, &k, &t)) {
++                        continue;
++                    }
++                }
+                 best = &fusion;
+                 best_raw = (int) fusion.ops_all.size();
+             }
+@@ -1415,5 +1605,9 @@ int ggml_metal_fusion_max(const ggml_cgraph * gf, int idx) {
+     }
+ 
+     // map the matched non-empty nodes back to the raw index span (views are included)
++    if (ggml_metal_fusion_moe_tail_enabled()) {
++        // a 10-expert MoE tail spans up to 22 raw nodes (10 VIEWs)
++        return idxs[i_f - 1] - idx + 1;
++    }
+     return std::min(GGML_METAL_FUSION_MAX, idxs[i_f - 1] - idx + 1);
+ }
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.h b/ggml/src/ggml-metal/ggml-metal-fusion.h
+index 287d687c2..7c866fd23 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.h
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.h
+@@ -43,6 +43,7 @@ typedef enum ggml_metal_fusion_id {
+     GGML_METAL_FUSION_MOE_REDUCE,   // MUL + expert VIEWs + ADD chain (MoE output reduction)
+     GGML_METAL_FUSION_SSM_CONV_SILU, // SSM_CONV + UNARY (silu)
+     GGML_METAL_FUSION_MUL_MAT_ADD,  // MUL_MAT + ADD (residual added in the few-row MMA store)
++    GGML_METAL_FUSION_MOE_TAIL,     // MoE weighted reduction + 1..2 following ADDs
+     GGML_METAL_FUSION_MV_EPI,       // one-token MUL_MAT + up to 3 of ADD | MUL | SCALE | SILU | SIGMOID (or the HC pre) in the mat-vec store
+ } ggml_metal_fusion_id;
+ 
+@@ -94,6 +95,11 @@ const ggml_metal_fusion * ggml_metal_fusion_next(
+         ggml_metal_fusion_mode mode,
+         int * n_out);
+ 
++// GGML_METAL_MOE_TAIL: decode a matched MoE tail group (raw node index of its MUL) for the encoder
++bool ggml_metal_fusion_moe_tail_enabled(void);
++bool ggml_metal_fusion_moe_tail_info(const struct ggml_cgraph * gf, int node_idx, int n_raw,
++        const struct ggml_tensor ** experts, const struct ggml_tensor ** weights, const struct ggml_tensor ** adds, int * n_expert, int * n_add);
++
+ // GGML_METAL_MV_EPI: element-wise epilogues in the one-token mat-vec store; decode the pattern for the encoder
+ bool ggml_metal_fusion_mv_epi_enabled(void);
+ int  ggml_metal_fusion_mv_epi_code(const struct ggml_tensor * node, const struct ggml_tensor * prev, const struct ggml_tensor ** operand);
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index 5b7a4895f..288d62414 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -1312,6 +1312,13 @@ typedef struct {
+     int32_t ne02; // n_tokens
+ } ggml_metal_kargs_moe_reduce;
+ 
++// MoE output reduction + the residual adds that follow it (GGML_METAL_MOE_TAIL)
++typedef struct {
++    int32_t  ne00;  // n_embd
++    int32_t  ne02;  // n_tokens
++    uint32_t zero;  // always 0: keeps the per-expert products rounded on their own in the exact mode (no fma contraction)
++} ggml_metal_kargs_moe_tail;
++
+ typedef struct {
+     int32_t nrows;
+ } ggml_metal_kargs_fwht;
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index e76de63cd..84588837b 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -4297,6 +4297,12 @@ int ggml_metal_op_bin(ggml_metal_op_t ctx, int idx) {
+             return ggml_metal_op_snake_fused(ctx, idx);
+         }
+ 
++        // MoE reduction + following ADDs
++        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_MOE_TAIL) {
++            ctx->count_fusions(fusion);
++            return ggml_metal_op_moe_tail(ctx, idx, n_fuse);
++        }
++
+         // MoE output reduction: experts * weights -> weighted sum
+         if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_MOE_REDUCE) {
+             ctx->count_fusions(fusion);
+@@ -5957,6 +5963,54 @@ int ggml_metal_op_topk_moe(ggml_metal_op_t ctx, int idx) {
+     return n_fuse;
+ }
+ 
++// GGML_METAL_MOE_TAIL: nodes [MUL, k-1 ADDs, t ADDs] (non-empty) -> kernel_moe_tail_f32
++int ggml_metal_op_moe_tail(ggml_metal_op_t ctx, int idx, int n_fuse) {
++    ggml_metal_library_t lib = ctx->lib;
++    ggml_metal_encoder_t enc = ctx->enc;
++
++    ggml_tensor * mul     = ctx->node(idx);
++    ggml_tensor * experts = mul->src[0];
++    ggml_tensor * weights = mul->src[1];
++    ggml_tensor * dst     = ctx->node(idx + n_fuse - 1);
++
++    const int k = (int) experts->ne[1];
++    const int t = n_fuse - k;
++    GGML_ASSERT(t >= 1 && t <= 2);
++
++    const ggml_tensor * adds[2] = { dst, dst };
++    for (int j = 0; j < t; ++j) {
++        const ggml_tensor * prev = ctx->node(idx + k - 1 + j);
++        const ggml_tensor * add  = ctx->node(idx + k + j);
++        adds[j] = add->src[0] == prev ? add->src[1] : add->src[0];
++    }
++
++    ggml_metal_kargs_moe_tail args = {
++        /*.ne00 =*/ (int32_t) experts->ne[0],
++        /*.ne02 =*/ (int32_t) experts->ne[2],
++        /*.zero =*/ 0u,
++    };
++
++    auto pipeline = ggml_metal_library_get_pipeline_moe_tail(lib, k, k > 8, t);
++
++    // exact mode: one thread per float4; fma mode: one thread per column (kernel_moe_reduce_f32), a quarter of them then do the float4 adds
++    const bool exact = k > 8;
++    const int nth = exact ? std::min(64, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline)) : std::min(256, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
++    const int n_col_tiles = exact ? (args.ne00/4 + nth - 1) / nth : (args.ne00 + nth - 1) / nth;
++    ggml_metal_encoder_set_threadgroup_memory_size(enc, nth*sizeof(float), 0);
++
++    ggml_metal_encoder_set_pipeline(enc, pipeline);
++    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(experts), 1);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(weights), 2);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(dst),     3);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(adds[0]), 4);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(adds[1]), 5);
++
++    ggml_metal_encoder_dispatch_threadgroups(enc, (uint32_t) args.ne02, (uint32_t) n_col_tiles, 1, nth, 1, 1);
++
++    return n_fuse;
++}
++
+ int ggml_metal_op_moe_reduce(ggml_metal_op_t ctx, int idx) {
+     ggml_metal_library_t lib = ctx->lib;
+     ggml_metal_encoder_t enc = ctx->enc;
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.h b/ggml/src/ggml-metal/ggml-metal-ops.h
+index c7d915c14..c4c2eba26 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.h
++++ b/ggml/src/ggml-metal/ggml-metal-ops.h
+@@ -115,6 +115,7 @@ int ggml_metal_op_argsort           (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_top_k             (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_topk_moe          (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_moe_reduce        (ggml_metal_op_t ctx, int idx);
++int ggml_metal_op_moe_tail        (ggml_metal_op_t ctx, int idx, int n_fuse);
+ int ggml_metal_op_tri               (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_opt_step_adamw    (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_opt_step_sgd      (ggml_metal_op_t ctx, int idx);
+diff --git a/ggml/src/ggml-metal/kernels/argsort.metal b/ggml/src/ggml-metal/kernels/argsort.metal
+index 5231b8395..527483926 100644
+--- a/ggml/src/ggml-metal/kernels/argsort.metal
++++ b/ggml/src/ggml-metal/kernels/argsort.metal
+@@ -5,6 +5,8 @@ constant int  FC_topk_moe_n_expert  [[function_constant(FC_TOPK_MOE + 1)]];
+ constant int  FC_topk_moe_top_k     [[function_constant(FC_TOPK_MOE + 2)]];
+ 
+ constant int  FC_moe_reduce_n_expert_used [[function_constant(FC_MOE_REDUCE + 0)]];
++constant bool FC_moe_tail_exact [[function_constant(FC_MOE_REDUCE + 1)]];
++constant int  FC_moe_tail_n_add [[function_constant(FC_MOE_REDUCE + 2)]];
+ 
+ // bitonic sort implementation following the CUDA kernels as reference
+ typedef void (argsort_t)(
+@@ -477,3 +479,92 @@ kernel void kernel_moe_reduce_f32(
+     }
+     dst[token * args.ne00 + col] = sum;
+ }
++
++// GGML_METAL_MOE_TAIL: the MoE weighted reduction and up to two following ADDs in one kernel, replaying the
++// unfused kernels stage by stage with an opaque value (xor with args.zero = 0) between stages, so that fast-math can neither contract
++// nor reassociate across what used to be separate kernels:
++//   fma mode (<= 8 experts)  : kernel_moe_reduce_f32 per column, then the residual ADDs as one kernel_bin_fuse chain (float4)
++//   exact mode (> 8 experts) : the MUL kernel's rounded products per column, then kernel_bin_fuse chains of <= 7 views (float4),
++//                              then the residual ADD (float4, single add)
++// One thread = 4 columns (the float4 the ADD kernels use).
++static inline float  mt_opq (float  x, uint z) { return as_type<float >(as_type<uint >(x) ^ z); }
++static inline float4 mt_opq4(float4 x, uint z) { return as_type<float4>(as_type<uint4>(x) ^ uint4(z)); }
++
++kernel void kernel_moe_tail_f32(
++        constant   ggml_metal_kargs_moe_tail & args,
++        device const float * experts,
++        device const float * weights,
++        device       float * dst,
++        device const float * add0,
++        device const float * add1,
++        threadgroup  float * shm [[threadgroup(0)]],
++        uint3   tgpig[[threadgroup_position_in_grid]],
++        ushort3 tpitg[[thread_position_in_threadgroup]],
++        ushort3   ntg[[threads_per_threadgroup]]) {
++    const int64_t token = tgpig.x;
++    const int k = FC_moe_reduce_n_expert_used;
++    const uint z = args.zero;
++
++    // fma mode: one column per thread, exactly kernel_moe_reduce_f32, handed to the float4 stage through threadgroup memory
++    // (threads = 4 x the float4 threads of the add stage)
++    if (!FC_moe_tail_exact) {
++        const int64_t col = (int64_t) tgpig.y * ntg.x + tpitg.x;
++        if (token < args.ne02 && col < args.ne00) {
++            const int64_t base = token * (int64_t) k * args.ne00 + col;
++            float sum = 0.0f;
++            FOR_UNROLL (int e = 0; e < k; ++e) {
++                sum += experts[base + e * args.ne00] * weights[token * k + e];
++            }
++            shm[tpitg.x] = sum;
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
++
++    const int64_t c4 = FC_moe_tail_exact ? (int64_t) tgpig.y * ntg.x + tpitg.x : (int64_t) tgpig.y * (ntg.x/4) + tpitg.x; // float4 column
++    if (token >= args.ne02 || 4*c4 >= args.ne00 || (!FC_moe_tail_exact && tpitg.x >= ntg.x/4)) {
++        return;
++    }
++    const int64_t base = token * (int64_t) k * args.ne00 + 4*c4;
++
++    float4 res;
++    if (!FC_moe_tail_exact) {
++        res = ((threadgroup float4 *) shm)[tpitg.x];
++    } else {
++        float4 v[16];
++        FOR_UNROLL (int e = 0; e < k; ++e) {
++            float p4[4];
++            FOR_UNROLL (short q = 0; q < 4; ++q) {
++                p4[q] = mt_opq(experts[base + q + e * args.ne00] * weights[token * k + e], z);
++            }
++            v[e] = float4(p4[0], p4[1], p4[2], p4[3]);
++        }
++        // ADD chains over the views, <= 7 adds per chain (kernel_bin_fuse, F adds)
++        res = v[0];
++        int e = 1;
++        while (e < k) {
++            const int f = min(7, k - e);
++            if (f == 1) {
++                res = mt_opq4(res + v[e], z);
++            } else {
++                float4 r = res;
++                for (int j = 0; j < f; ++j) {
++                    r += v[e + j];
++                }
++                res = mt_opq4(r, z);
++            }
++            e += f;
++        }
++    }
++
++    device const float4 * a0 = (device const float4 *) (add0 + token * args.ne00) + c4;
++    device const float4 * a1 = (device const float4 *) (add1 + token * args.ne00) + c4;
++    if (FC_moe_tail_n_add == 1) {
++        res = mt_opq4(res + a0[0], z);
++    } else if (FC_moe_tail_n_add == 2) {
++        float4 r = res;
++        r += a0[0];
++        r += a1[0];
++        res = mt_opq4(r, z);
++    }
++    ((device float4 *) (dst + token * args.ne00))[c4] = res;
++}
+-- 
+2.54.0 (Apple Git-157)
+

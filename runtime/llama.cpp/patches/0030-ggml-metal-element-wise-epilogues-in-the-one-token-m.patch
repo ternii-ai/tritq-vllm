@@ -1,0 +1,934 @@
+From cf2439bb22f150beb250d6a40b1cc78041c9d200 Mon Sep 17 00:00:00 2001
+From: Wai Chung <351198037+ternii-ai@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 12:00:03 +0000
+Subject: [PATCH 30/44] ggml-metal: element-wise epilogues in the one-token
+ mat-vec store
+
+GGML_METAL_MV_EPI (on by default, =0 turns it off). When a one-token
+TQ9/TQ27/TQ81 or Q8_0 mat-vec is followed by up to three element-wise
+nodes that only consume its output - ADD or MUL with a same-shape or
+single-value operand, SCALE (scale, bias), SILU, SIGMOID - the mat-vec
+kernel applies them to each output value before the store and writes
+the last node's tensor. This removes the follow-up dispatches and the
+barrier in front of each of them. On the TR models it takes:
+  35B : the DeltaNet / attention output projection + residual ADD (40 per
+        token), the shared expert down projection * sigmoid gate (40)
+  180B: the hyper-connection down projection + SCALE + SILU (88),
+        hc_inject + SCALE + SIGMOID + SCALE (88), shared expert * gate (44)
+
+Exactness: each op runs the expression of its own kernel (kernel_bin
+ADD/MUL, kernel_unary SCALE/SILU/SIGMOID) on the value the mat-vec would
+have stored, and the value between two ops is made opaque (xor with a
+runtime zero), so fast-math can neither contract nor reassociate across
+what were separate kernels. With the function constants unset the
+kernels compile to the previous code.
+
+To make the groups contiguous, graph_optimize first moves the single
+consumer of such a mat-vec right behind it (through whole-tensor
+reshapes), when its other input already exists; if that input is
+produced after the mat-vec, its producers are hoisted in front of the
+mat-vec instead (the shared expert gate and its sigmoid). Moves keep all
+data dependencies. Row counts are never read in this phase, so every
+ubatch size gets the same order; the fusion itself only applies to one
+token (n_tokens > 1 keeps the mat-mat / few-row kernels and the separate
+nodes). The mat-vec input and the operands are kept alive to the group's
+last node (alloc deps), and the group's output may not overlap the input
+vector, not even as an in-place reuse at the same address.
+
+Bit-identical to r9: greedy text and top-8 log-probabilities over 40
+steps on the 5 LP prompts, both models; byte-identical on standalone
+graphs (Q8_0 [2560 -> 320] + SCALE + SILU / + ADD / + MUL / + SIGMOID
+chains, 1 and 3 tokens).
+The epilogue groups get their alloc deps only from the pass that follows
+the data (the mat-vec input and the epilogue operands, kept to the
+group's last node); the generic op-sequence match skips them. That match
+reads ops only and could take a mat-vec followed by another mat-vec's
+SCALE / SIGMOID / SCALE chain for a group; the reorder then moved the
+dep's `until` node ahead of a kept tensor's producer and the allocator
+put live tensors on top of each other (found with 0036 on the
+Qwen3.8-Flash-Next MTP draft graph, whose draft tokens changed).
+---
+ ggml/src/ggml-metal/ggml-metal-common.cpp | 164 +++++++++++++++++++
+ ggml/src/ggml-metal/ggml-metal-common.h   |   1 +
+ ggml/src/ggml-metal/ggml-metal-device.cpp |  15 ++
+ ggml/src/ggml-metal/ggml-metal-device.h   |   1 +
+ ggml/src/ggml-metal/ggml-metal-fusion.cpp | 191 ++++++++++++++++++++++
+ ggml/src/ggml-metal/ggml-metal-fusion.h   |   5 +
+ ggml/src/ggml-metal/ggml-metal-impl.h     |   6 +
+ ggml/src/ggml-metal/ggml-metal-ops.cpp    |  51 +++++-
+ ggml/src/ggml-metal/ggml-metal.cpp        |   5 +
+ ggml/src/ggml-metal/kernels/mul_mv.metal  | 140 ++++++++++++++--
+ 10 files changed, 566 insertions(+), 13 deletions(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-common.cpp b/ggml/src/ggml-metal/ggml-metal-common.cpp
+index 6e4042ef3..7d922a578 100644
+--- a/ggml/src/ggml-metal/ggml-metal-common.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-common.cpp
+@@ -5,6 +5,7 @@
+ #include "ggml-impl.h"
+ #include "ggml-backend-impl.h"
+ 
++#include <algorithm>
+ #include <vector>
+ 
+ // must stay in sync with the kernel_fwht_<type>_<N> templates in misc.metal. Widths up to
+@@ -598,6 +599,169 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node
+     return res;
+ }
+ 
++// (GGML_METAL_MV_EPI) move the single element-wise consumer of a mat-vec (ADD / MUL / SCALE / SILU, possibly
++// behind a whole-tensor reshape) right behind it, so that the fusion table can run it in the mat-vec store. A consumer moves only
++// when every other input of it is produced before the mat-vec and nothing in between writes that input's memory; the moved nodes
++// keep all data dependencies, so the values are unchanged. Row counts are not read (every ubatch size gets the same order).
++static const ggml_tensor * mv_pull_strip(const ggml_tensor * t) {
++    while (t && (t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW) && t->src[0] && t->view_offs == 0 &&
++           ggml_nelements(t) == ggml_nelements(t->src[0]) && ggml_is_contiguous(t) && ggml_is_contiguous(t->src[0])) {
++        t = t->src[0];
++    }
++    return t;
++}
++
++static const ggml_tensor * mv_pull_root(const ggml_tensor * t) {
++    while (t && t->view_src) t = t->view_src;
++    return t;
++}
++
++static void ggml_metal_graph_mv_pull(ggml_cgraph * gf) {
++    const int n = gf->n_nodes;
++    constexpr int N_WINDOW = 256;
++    constexpr uint32_t S2_FLAGS = (1u << 24) | (1u << 25) | (1u << 26) | (1u << 27) | (1u << 28);
++
++    std::vector<ggml_tensor *> nodes(gf->nodes, gf->nodes + n);
++
++    for (int i = 0; i < n; ++i) {
++        ggml_tensor * mm = nodes[i];
++        if (mm->op != GGML_OP_MUL_MAT || !mm->src[0] || !mm->src[1] || mm->src[1]->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32) {
++            continue;
++        }
++        const ggml_type t0 = mm->src[0]->type;
++        if (!(t0 == GGML_TYPE_TQ9_128 || t0 == GGML_TYPE_TQ27_128 || t0 == GGML_TYPE_TQ81_128 || t0 == GGML_TYPE_Q8_0)) {
++            continue;
++        }
++
++        int at = i;              // position of the chain's last node
++        ggml_tensor * prev = mm;
++        int n_operand = 0;
++        for (int depth = 0; depth < 3; ++depth) {
++            // the hash lookup of the use count goes by pointer, so the reordered vector can be passed through a temp view
++            int prev_uses = -1;
++            {
++                const size_t h = ggml_hash_find(&gf->visited_hash_set, prev);
++                if (h == GGML_HASHSET_FULL || !ggml_bitset_get(gf->visited_hash_set.used, h)) break;
++                prev_uses = gf->use_counts[h];
++            }
++            if (prev_uses != 1 || (prev->flags & GGML_TENSOR_FLAG_OUTPUT)) break;
++
++            // find the consumer (through reshapes of prev)
++            std::vector<int> views;
++            const ggml_tensor * linked = prev;
++            int c = -1;
++            for (int k = at + 1; k < n && k < at + N_WINDOW; ++k) {
++                ggml_tensor * t = nodes[k];
++                if (ggml_op_is_empty(t->op) && t->src[0] == linked && mv_pull_strip(t) == prev) {
++                    views.push_back(k);
++                    linked = t;
++                    continue;
++                }
++                bool uses = false;
++                for (int s = 0; s < GGML_MAX_SRC; ++s) uses |= t->src[s] == linked;
++                if (uses) { c = k; break; }
++            }
++            if (c < 0) break;
++            ggml_tensor * cn = nodes[c];
++            if ((cn->flags & S2_FLAGS) || !(cn->flags & GGML_TENSOR_FLAG_COMPUTE)) break;
++            const ggml_tensor * o = nullptr;
++            if (ggml_metal_fusion_mv_epi_code(cn, prev, &o) == 0) break;
++            if (o && ++n_operand > 1) break;
++
++            // the other input must exist before the mat-vec and not be written in between
++            bool ok = true;
++            bool late = false; // an input is produced between the mat-vec and the consumer
++            for (int s = 0; s < GGML_MAX_SRC && ok; ++s) {
++                const ggml_tensor * src = cn->src[s];
++                if (!src || mv_pull_strip(src) == prev) continue;
++                int pidx = -1;
++                for (int k = 0; k < n; ++k) { if (nodes[k] == src) { pidx = k; break; } }
++                if (pidx >= c) { ok = false; break; }
++                if (pidx >= i) { late = true; continue; }
++                const ggml_tensor * r = mv_pull_root(src);
++                for (int k = i + 1; k < c && ok; ++k) {
++                    const ggml_tensor * t = nodes[k];
++                    if (ggml_op_is_empty(t->op)) continue;
++                    if (t == r || mv_pull_root(t) == r) ok = false;
++                }
++            }
++            if (!ok) break;
++
++            if (late && depth == 0) {
++                // first try to hoist the producers of the late inputs (all inside (i, c), none depending on the mat-vec) to right before it
++                std::vector<int> S;
++                std::vector<int> work;
++                for (int s = 0; s < GGML_MAX_SRC; ++s) {
++                    const ggml_tensor * src = cn->src[s];
++                    if (!src || mv_pull_strip(src) == prev) continue;
++                    for (int k = i + 1; k < c; ++k) if (nodes[k] == src) work.push_back(k);
++                }
++                bool hok = true;
++                while (!work.empty() && hok) {
++                    const int k = work.back(); work.pop_back();
++                    if (std::find(S.begin(), S.end(), k) != S.end()) continue;
++                    if (k == i || std::find(views.begin(), views.end(), k) != views.end()) { hok = false; break; }
++                    const ggml_tensor * t = nodes[k];
++                    if ((t->flags & S2_FLAGS) || (!ggml_op_is_empty(t->op) && t->view_src)) { hok = false; break; }
++                    S.push_back(k);
++                    for (int s = 0; s < GGML_MAX_SRC; ++s) {
++                        const ggml_tensor * src = t->src[s];
++                        if (!src) continue;
++                        for (int q = i; q < c; ++q) if (nodes[q] == src) work.push_back(q);
++                    }
++                    if ((int) S.size() > 16) hok = false;
++                }
++                if (hok && !S.empty()) {
++                    // nothing between the mat-vec and the moved nodes may write what they read
++                    std::sort(S.begin(), S.end());
++                    for (int k = i; k < S.back() && hok; ++k) {
++                        if (std::find(S.begin(), S.end(), k) != S.end()) continue;
++                        const ggml_tensor * t = nodes[k];
++                        if (ggml_op_is_empty(t->op)) continue;
++                        const ggml_tensor * rt = mv_pull_root(t);
++                        for (int q : S) for (int s = 0; s < GGML_MAX_SRC && hok; ++s) {
++                            const ggml_tensor * src = nodes[q]->src[s];
++                            if (src && (src == t || mv_pull_root(src) == rt)) hok = false;
++                        }
++                    }
++                }
++                if (hok && !S.empty()) {
++                    std::vector<ggml_tensor *> moved;
++                    for (int q : S) moved.push_back(nodes[q]);
++                    for (int q = (int) S.size() - 1; q >= 0; --q) nodes.erase(nodes.begin() + S[q]);
++                    nodes.insert(nodes.begin() + i, moved.begin(), moved.end());
++                    i += (int) S.size() - 1; // the loop's ++i lands on the mat-vec again, now without a late input
++                    break;
++                }
++            }
++
++            if (late) break;
++
++            // move views + consumer to right after `at` (if not already there)
++            std::vector<int> mv = views; mv.push_back(c);
++            bool adjacent = true;
++            for (size_t q = 0; q < mv.size(); ++q) adjacent &= mv[q] == at + 1 + (int) q;
++            if (!adjacent) {
++                std::vector<ggml_tensor *> moved;
++                for (int q : mv) moved.push_back(nodes[q]);
++                for (int q = (int) mv.size() - 1; q >= 0; --q) nodes.erase(nodes.begin() + mv[q]);
++                nodes.insert(nodes.begin() + at + 1, moved.begin(), moved.end());
++            }
++            at = at + (int) mv.size();
++            prev = cn;
++        }
++    }
++
++    for (int i = 0; i < n; ++i) gf->nodes[i] = nodes[i];
++}
++
++// node moves that make fusable groups contiguous; must run before the fusion alloc deps are collected
++void ggml_graph_optimize_prepass(ggml_cgraph * gf) {
++    if (ggml_metal_fusion_mv_epi_enabled()) {
++        ggml_metal_graph_mv_pull(gf);
++    }
++}
++
+ void ggml_graph_optimize(ggml_cgraph * gf) {
+     const int n = gf->n_nodes;
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal-common.h b/ggml/src/ggml-metal/ggml-metal-common.h
+index c86d92b9d..8f845df7e 100644
+--- a/ggml/src/ggml-metal/ggml-metal-common.h
++++ b/ggml/src/ggml-metal/ggml-metal-common.h
+@@ -49,6 +49,7 @@ bool ggml_mem_ranges_check(ggml_mem_ranges_t mrs, const struct ggml_tensor * ten
+ // note: this implementation is generic and not specific to metal
+ //       if it proves to work well, we can start using it for other backends in the future
+ void ggml_graph_optimize(struct ggml_cgraph * gf);
++void ggml_graph_optimize_prepass(struct ggml_cgraph * gf);
+ 
+ // mat-mat vs mat-vec dispatch; used by both supports_op and ggml_metal_op_mul_mat*
+ bool ggml_metal_op_mul_mat_use_fwht (const struct ggml_tensor * op, size_t max_tg_mem);
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index f4d6069cc..86e85a12b 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -7,6 +7,7 @@
+ #include "ggml-impl.h"
+ 
+ #include <cassert>
++#include <cstring>
+ #include <memory>
+ #include <string>
+ #include <unordered_map>
+@@ -1021,6 +1022,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
+ }
+ 
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_metal_library_t lib, const ggml_tensor * op) {
++    return ggml_metal_library_get_pipeline_mul_mv_epi(lib, op, 0, 0, 0);
++}
++
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_epi(ggml_metal_library_t lib, const ggml_tensor * op, int epi0, int epi1, int epi2) {
+     GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
+     GGML_TENSOR_LOCALS( int32_t, ne1, op->src[1], ne);
+ 
+@@ -1245,6 +1250,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
+ 
+     snprintf(base, 256, "kernel_mul_mv_%s_%s%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
+     snprintf(name, 256, "%s_nsg=%d_ne12=%d_r2=%d_r3=%d_split=%d", base, nsg, ne12, r2, r3, split);
++    if (epi0 || epi1 || epi2) {
++        // mat-vec epilogue variant
++        const size_t l = strlen(name);
++        snprintf(name + l, 256 - l, "_epi=%d,%d,%d", epi0, epi1, epi2);
++    }
+ 
+     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+     if (!res.pipeline) {
+@@ -1255,6 +1265,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
+         ggml_metal_cv_set_int16(cv, r2,             FC_MUL_MV + 3);
+         ggml_metal_cv_set_int16(cv, r3,             FC_MUL_MV + 4);
+         ggml_metal_cv_set_bool (cv, split,          FC_MUL_MV + 5);
++        if (epi0 || epi1 || epi2) {
++            ggml_metal_cv_set_int16(cv, (int16_t) epi0, FC_MUL_MV + 10);
++            ggml_metal_cv_set_int16(cv, (int16_t) epi1, FC_MUL_MV + 11);
++            ggml_metal_cv_set_int16(cv, (int16_t) epi2, FC_MUL_MV + 12);
++        }
+ 
+         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index e6fcd5e9d..4d0912325 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -145,6 +145,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mm
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_auto   (ggml_metal_library_t lib, const struct ggml_tensor * op, bool add);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm            (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv            (ggml_metal_library_t lib, const struct ggml_tensor * op);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_epi        (ggml_metal_library_t lib, const struct ggml_tensor * op, int epi0, int epi1, int epi2);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_map0    (ggml_metal_library_t lib, int ne02, int ne20);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_amax(ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_amax_part(ggml_metal_library_t lib);
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.cpp b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+index d78ca7c4b..3b927dee6 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+@@ -706,6 +706,144 @@ static bool ggml_metal_fusion_check_mul_mat_add(
+         (add->data == res->data || !ggml_metal_fusion_overlap(add, res));
+ }
+ 
++// ---- mat-vec epilogue -------------------------------
++
++bool ggml_metal_fusion_mv_epi_enabled(void) {
++    static int on = -1;
++    if (on < 0) { const char * e = getenv("GGML_METAL_MV_EPI"); on = e ? atoi(e) != 0 : 1; }
++    return on;
++}
++
++static bool ggml_metal_mv_epi_type_ok(enum ggml_type t) {
++    return t == GGML_TYPE_TQ9_128 || t == GGML_TYPE_TQ27_128 || t == GGML_TYPE_TQ81_128 || t == GGML_TYPE_Q8_0;
++}
++
++// strip RESHAPE / VIEW nodes that only reinterpret the whole contiguous data of their source
++static const ggml_tensor * ggml_metal_mv_epi_strip(const ggml_tensor * t) {
++    while (t && (t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW) && t->src[0] && t->view_offs == 0 &&
++           ggml_nelements(t) == ggml_nelements(t->src[0]) && ggml_is_contiguous(t) && ggml_is_contiguous(t->src[0])) {
++        t = t->src[0];
++    }
++    return t;
++}
++
++// epilogue op code of node (reading prev, possibly through whole-tensor reshapes), 0 if not an epilogue op;
++// *operand = the other input of an ADD / MUL
++int ggml_metal_fusion_mv_epi_code(const struct ggml_tensor * node, const struct ggml_tensor * prev, const struct ggml_tensor ** operand) {
++    *operand = nullptr;
++    if (node->type != GGML_TYPE_F32 || !ggml_is_contiguous(node) || ggml_nelements(node) != ggml_nelements(prev)) {
++        return 0;
++    }
++    switch (node->op) {
++        case GGML_OP_ADD:
++        case GGML_OP_MUL:
++            {
++                const bool a0 = ggml_metal_mv_epi_strip(node->src[0]) == prev;
++                const bool a1 = ggml_metal_mv_epi_strip(node->src[1]) == prev;
++                if (a0 == a1) {
++                    return 0;
++                }
++                const ggml_tensor * o = a0 ? node->src[1] : node->src[0];
++                if (o->type != GGML_TYPE_F32 || !ggml_is_contiguous(o) || !(ggml_nelements(o) == 1 || ggml_are_same_shape(o, node))) {
++                    return 0;
++                }
++                *operand = o;
++                return node->op == GGML_OP_ADD ? 1 : 2;
++            }
++        case GGML_OP_SCALE:
++            return ggml_metal_mv_epi_strip(node->src[0]) == prev ? 3 : 0;
++        case GGML_OP_UNARY:
++            if (ggml_metal_mv_epi_strip(node->src[0]) != prev) return 0;
++            if (ggml_get_unary_op(node) == GGML_UNARY_OP_SILU)    return 4;
++            if (ggml_get_unary_op(node) == GGML_UNARY_OP_SIGMOID) return 6;
++            return 0;
++        default:
++            return 0;
++    }
++}
++
++static bool ggml_metal_fusion_check_mv_epi(
++        const ggml_metal_fusion       * fusion,
++        const ggml_tensor * const     * nodes,
++        const ggml_cgraph             * gf,
++        const int                     * node_idxs,
++              int                       idx,
++              ggml_metal_fusion_mode    mode) {
++    if (!ggml_metal_fusion_mv_epi_enabled()) {
++        return false;
++    }
++
++    const ggml_tensor * mm = nodes[0];
++    if (!mm->src[0] || !mm->src[1] || !ggml_metal_mv_epi_type_ok(mm->src[0]->type) || mm->src[1]->type != GGML_TYPE_F32 ||
++        mm->type != GGML_TYPE_F32 || !ggml_is_contiguous(mm) || ggml_get_op_params_i32(mm, 1) == GGML_HINT_SRC0_IS_HADAMARD ||
++        mm->src[0]->ne[2] != 1 || mm->src[0]->ne[3] != 1) {
++        return false;
++    }
++
++    int n_operand = 0;
++    for (int j = 1; j < (int) fusion->ops.size(); ++j) {
++        const ggml_tensor * prev = nodes[j - 1];
++        const ggml_tensor * cur  = nodes[j];
++        if ((cur->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || (prev->flags & GGML_TENSOR_FLAG_OUTPUT)) {
++            return false;
++        }
++        // nodes absorbed by or carrying a TQ step-2 fusion stay out (ggml-metal-ops.h GGML_METAL_S2_*, bits 24-28)
++        if ((cur->flags | prev->flags) & (0x1Fu << 24)) {
++            return false;
++        }
++        // the intermediate value is used once: by cur, directly or through one whole-tensor reshape between them
++        const int rp = node_idxs[idx + j - 1];
++        const int rc = node_idxs[idx + j];
++        if (ggml_node_get_use_count(gf, rp) != 1) {
++            return false;
++        }
++        const ggml_tensor * linked = prev;
++        for (int r = rp + 1; r < rc; ++r) {
++            const ggml_tensor * t = gf->nodes[r];
++            if (!ggml_op_is_empty(t->op)) {
++                return false;
++            }
++            if (ggml_metal_mv_epi_strip(t) == prev && t->src[0] == linked) {
++                if (ggml_node_get_use_count(gf, r) != 1 || (t->flags & GGML_TENSOR_FLAG_OUTPUT)) {
++                    return false;
++                }
++                linked = t;
++            }
++        }
++        if (cur->src[0] != linked && cur->src[1] != linked) {
++            return false;
++        }
++        const ggml_tensor * o = nullptr;
++        if (ggml_metal_fusion_mv_epi_code(cur, prev, &o) == 0) {
++            return false;
++        }
++        if (o && ggml_metal_mv_epi_strip(o) == prev) {
++            return false;
++        }
++        n_operand += o != nullptr;
++    }
++    if (n_operand > 1) {
++        return false;
++    }
++
++    if (mode == GGML_METAL_FUSION_FULL) {
++        // one token only: the plain mat-vec kernels (row counts are not read in the structural phase, so ubatch sizes share one order)
++        const ggml_tensor * s1 = mm->src[1];
++        if (s1->ne[1] != 1 || s1->ne[2] != 1 || s1->ne[3] != 1 || !ggml_is_contiguous(s1)) {
++            return false;
++        }
++        // every threadgroup reads the whole input vector: the output may not share any byte
++        // with them, not even as an in-place reuse that starts at the same address
++        const ggml_tensor * out = nodes[fusion->ops.size() - 1];
++        if (ggml_metal_fusion_overlap(out, s1)) {
++            return false;
++        }
++    }
++
++    return true;
++}
++
++
+ // ---- patterns ------------------------------------------------------------
+ 
+ static const std::vector<ggml_op> ops_norm_mul         = { GGML_OP_NORM, GGML_OP_MUL };
+@@ -725,6 +863,14 @@ static const std::vector<ggml_op> ops_snake = { GGML_OP_MUL, GGML_OP_SIN, GGML_O
+ 
+ static const std::vector<ggml_op> ops_gdn_cache = { GGML_OP_GATED_DELTA_NET, GGML_OP_CPY };
+ 
++static const std::vector<ggml_op> ops_mv_add        = { GGML_OP_MUL_MAT, GGML_OP_ADD };
++static const std::vector<ggml_op> ops_mv_mul        = { GGML_OP_MUL_MAT, GGML_OP_MUL };
++static const std::vector<ggml_op> ops_mv_scale      = { GGML_OP_MUL_MAT, GGML_OP_SCALE };
++static const std::vector<ggml_op> ops_mv_silu       = { GGML_OP_MUL_MAT, GGML_OP_UNARY };
++static const std::vector<ggml_op> ops_mv_scale_silu = { GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_UNARY };
++static const std::vector<ggml_op> ops_mv_unary_scale = { GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_SCALE };
++static const std::vector<ggml_op> ops_mv_scale_unary_scale = { GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE };
++
+ static const std::vector<ggml_op> ops_ssm_conv_silu = { GGML_OP_SSM_CONV, GGML_OP_UNARY };
+ 
+ static const std::vector<ggml_op> ops_moe_reduce_2 = {
+@@ -784,6 +930,13 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
+     { GGML_METAL_FUSION_MOE_REDUCE,     ops_moe_reduce_7,           {},     true,  ggml_metal_fusion_check_moe_reduce },
+     { GGML_METAL_FUSION_MOE_REDUCE,     ops_moe_reduce_8,           {},     true,  ggml_metal_fusion_check_moe_reduce },
+     { GGML_METAL_FUSION_SSM_CONV_SILU,  ops_ssm_conv_silu,          {},     false, ggml_metal_fusion_check_ssm_conv_silu },
++    { GGML_METAL_FUSION_MV_EPI,         ops_mv_add,                 {},     true,  ggml_metal_fusion_check_mv_epi },
++    { GGML_METAL_FUSION_MV_EPI,         ops_mv_mul,                 {},     true,  ggml_metal_fusion_check_mv_epi },
++    { GGML_METAL_FUSION_MV_EPI,         ops_mv_scale,               {},     true,  ggml_metal_fusion_check_mv_epi },
++    { GGML_METAL_FUSION_MV_EPI,         ops_mv_silu,                {},     true,  ggml_metal_fusion_check_mv_epi },
++    { GGML_METAL_FUSION_MV_EPI,         ops_mv_scale_silu,          {},     true,  ggml_metal_fusion_check_mv_epi },
++    { GGML_METAL_FUSION_MV_EPI,         ops_mv_unary_scale,         {},     true,  ggml_metal_fusion_check_mv_epi },
++    { GGML_METAL_FUSION_MV_EPI,         ops_mv_scale_unary_scale,   {},     true,  ggml_metal_fusion_check_mv_epi },
+     { GGML_METAL_FUSION_MUL_MAT_ADD,    ops_mul_mat_add,            {},     false, ggml_metal_fusion_check_mul_mat_add },
+ };
+ 
+@@ -826,10 +979,42 @@ static void ggml_metal_fusion_add_pattern_alloc_deps(
+     }
+ }
+ 
++// mat-vec epilogue groups may have reshapes between their nodes, which the raw pattern match below does not
++// see: keep the mat-vec input and the epilogue operands alive until the group's last node
++static void ggml_metal_fusion_add_mv_epi_deps(
++        void * user_data,
++        void (*add_alloc_dep)(void *, ggml_tensor *, ggml_tensor *),
++        ggml_cgraph * gf) {
++    for (int i = 0; i < gf->n_nodes; ++i) {
++        ggml_tensor * mm = gf->nodes[i];
++        if (mm->op != GGML_OP_MUL_MAT || !mm->src[0] || !ggml_metal_mv_epi_type_ok(mm->src[0]->type)) continue;
++        std::vector<ggml_tensor *> keep = { mm->src[1] };
++        const ggml_tensor * prev = mm;
++        ggml_tensor * last = nullptr;
++        int j = i + 1;
++        for (int d = 0; d < 3 && j < gf->n_nodes; ++d) {
++            while (j < gf->n_nodes && ggml_op_is_empty(gf->nodes[j]->op)) j++;
++            if (j >= gf->n_nodes) break;
++            ggml_tensor * cur = gf->nodes[j];
++            const ggml_tensor * o = nullptr;
++            if (ggml_metal_fusion_mv_epi_code(cur, prev, &o) == 0) break;
++            if (o) keep.push_back(const_cast<ggml_tensor *>(o));
++            last = cur; prev = cur; j++;
++        }
++        if (last) {
++            for (ggml_tensor * k : keep) add_alloc_dep(user_data, k, last);
++        }
++    }
++}
++
+ void ggml_metal_fusion_add_alloc_deps(
+         void * user_data,
+         void (*add_alloc_dep)(void *, ggml_tensor *, ggml_tensor *),
+         ggml_cgraph * gf) {
++    if (ggml_metal_fusion_mv_epi_enabled()) {
++        ggml_metal_fusion_add_mv_epi_deps(user_data, add_alloc_dep, gf);
++    }
++
+     for (int i = 0; i < gf->n_nodes; ++i) {
+         const ggml_metal_fusion * best = nullptr;
+         int best_raw = 0;
+@@ -838,6 +1023,12 @@ void ggml_metal_fusion_add_alloc_deps(
+             if ((int) fusion.ops_all.size() <= best_raw) {
+                 continue;
+             }
++            // mat-vec epilogue groups get their deps from ggml_metal_fusion_add_mv_epi_deps, which follows the data: the op-only match
++            // below can take unrelated neighbours (e.g. a mat-vec followed by another mat-vec's SCALE / SIGMOID / SCALE chain) for a
++            // group, and a dep whose `until` node the reorder then moves ahead of a kept tensor's producer corrupts the allocation
++            if (fusion.id == GGML_METAL_FUSION_MV_EPI) {
++                continue;
++            }
+             if (ggml_metal_fusion_match_raw_pattern(gf, i, fusion.ops_all)) {
+                 best = &fusion;
+                 best_raw = (int) fusion.ops_all.size();
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.h b/ggml/src/ggml-metal/ggml-metal-fusion.h
+index 5d994c249..287d687c2 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.h
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.h
+@@ -43,6 +43,7 @@ typedef enum ggml_metal_fusion_id {
+     GGML_METAL_FUSION_MOE_REDUCE,   // MUL + expert VIEWs + ADD chain (MoE output reduction)
+     GGML_METAL_FUSION_SSM_CONV_SILU, // SSM_CONV + UNARY (silu)
+     GGML_METAL_FUSION_MUL_MAT_ADD,  // MUL_MAT + ADD (residual added in the few-row MMA store)
++    GGML_METAL_FUSION_MV_EPI,       // one-token MUL_MAT + up to 3 of ADD | MUL | SCALE | SILU | SIGMOID (or the HC pre) in the mat-vec store
+ } ggml_metal_fusion_id;
+ 
+ struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp
+@@ -93,6 +94,10 @@ const ggml_metal_fusion * ggml_metal_fusion_next(
+         ggml_metal_fusion_mode mode,
+         int * n_out);
+ 
++// GGML_METAL_MV_EPI: element-wise epilogues in the one-token mat-vec store; decode the pattern for the encoder
++bool ggml_metal_fusion_mv_epi_enabled(void);
++int  ggml_metal_fusion_mv_epi_code(const struct ggml_tensor * node, const struct ggml_tensor * prev, const struct ggml_tensor ** operand);
++
+ // optimize phase: maximum number of nodes starting at idx (a raw sequential graph index) that
+ // could be fused on a device with props, chaining patterns back-to-back. returns at least 1.
+ int ggml_metal_fusion_max(const struct ggml_cgraph * gf, int idx);
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index d3eac5006..5b7a4895f 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -552,6 +552,12 @@ typedef struct {
+     int32_t  nr0;
+     int16_t  r2;
+     int16_t  r3;
++    float    epi_s;  // mat-vec epilogue: SCALE scale
++    float    epi_b;  //                                       SCALE bias
++    int32_t  epi_os; //                                       operand stride (0 = one value broadcast, 1 = per output)
++    uint32_t epi_z;  //                                       always 0: opaque value between the epilogue ops (no fusing across them)
++    float    epi_s2; //                                       SCALE scale of a second SCALE
++    float    epi_b2; //                                       SCALE bias of a second SCALE
+ } ggml_metal_kargs_mul_mv;
+ 
+ typedef struct {
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index a5626d9e0..364d1e761 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -2642,7 +2642,40 @@ static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
+         (t0 == GGML_TYPE_TQ9_128 || t0 == GGML_TYPE_TQ27_128 || t0 == GGML_TYPE_TQ81_128);
+     static const int nt_of[9] = {1, 1, 2, 3, 4, 3, 3, 4, 4};
+ 
+-    auto pipeline = use_ext ? ggml_metal_library_get_pipeline_mul_mv_ext_tqd(lib, op, nt_of[ne11]) : ggml_metal_library_get_pipeline_mul_mv(lib, op);
++    // GGML_METAL_MV_EPI: the following element-wise nodes run in the mat-vec store
++    int n_fuse = 1;
++    int epi[3] = {0, 0, 0};
++    const ggml_tensor * epi_opnd = nullptr;
++    float epi_s = 0.0f, epi_b = 0.0f, epi_s2 = 0.0f, epi_b2 = 0.0f;
++    bool  scale_seen = false;
++    ggml_tensor * out = op;
++    if (!use_ext && ctx->use_fusion() && ggml_metal_fusion_mv_epi_enabled()) {
++        int nf = 1;
++        const ggml_metal_fusion * f = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &nf);
++        if (f && ggml_metal_fusion_get_id(f) == GGML_METAL_FUSION_MV_EPI && nf <= 4) {
++            n_fuse = nf;
++            for (int j = 1; j < nf; ++j) {
++                const ggml_tensor * o = nullptr;
++                epi[j - 1] = ggml_metal_fusion_mv_epi_code(ctx->node(idx + j), ctx->node(idx + j - 1), &o);
++                GGML_ASSERT(epi[j - 1] != 0);
++                if (o) epi_opnd = o;
++                if (epi[j - 1] == 3) {
++                    if (!scale_seen) {
++                        epi_s = ggml_get_op_params_f32(ctx->node(idx + j), 0);
++                        epi_b = ggml_get_op_params_f32(ctx->node(idx + j), 1);
++                        scale_seen = true;
++                    } else {
++                        epi_s2 = ggml_get_op_params_f32(ctx->node(idx + j), 0);
++                        epi_b2 = ggml_get_op_params_f32(ctx->node(idx + j), 1);
++                    }
++                }
++            }
++            out = ctx->node(idx + nf - 1);
++            ctx->count_fusions(f);
++        }
++    }
++
++    auto pipeline = use_ext ? ggml_metal_library_get_pipeline_mul_mv_ext_tqd(lib, op, nt_of[ne11]) : ggml_metal_library_get_pipeline_mul_mv_epi(lib, op, epi[0], epi[1], epi[2]);
+ 
+     const int nr0 = pipeline.nr0;
+     const int nr1 = pipeline.nr1;
+@@ -2670,13 +2703,25 @@ static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
+         /*.nr0  =*/ nr0,
+         /*.r2   =*/ r2,
+         /*.r3   =*/ r3,
++        /*.epi_s  =*/ epi_s,
++        /*.epi_b  =*/ epi_b,
++        /*.epi_os =*/ epi_opnd ? (ggml_nelements(epi_opnd) == 1 ? 0 : 1) : 0,
++        /*.epi_z  =*/ 0u,
++        /*.epi_s2 =*/ epi_s2,
++        /*.epi_b2 =*/ epi_b2,
+     };
+ 
+     ggml_metal_encoder_set_pipeline(enc, pipeline);
+     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
+-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         3);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(out),        3);
++    if (!use_ext) {
++        const ggml_type t0e = op->src[0]->type;
++        if (t0e == GGML_TYPE_TQ9_128 || t0e == GGML_TYPE_TQ27_128 || t0e == GGML_TYPE_TQ81_128 || t0e == GGML_TYPE_Q8_0) {
++            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(epi_opnd ? epi_opnd : out), 4);
++        }
++    }
+ 
+     ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
+ 
+@@ -2689,7 +2734,7 @@ static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
+         ggml_metal_encoder_dispatch_threadgroups(enc, ((ne01 + nr0*nsg - 1)/(nr0*nsg)), ((ne11 + nr1 - 1)/nr1), ne12*ne13, 32, nsg, 1);
+     }
+ 
+-    return 1;
++    return n_fuse;
+ }
+ 
+ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
+diff --git a/ggml/src/ggml-metal/ggml-metal.cpp b/ggml/src/ggml-metal/ggml-metal.cpp
+index 1a3997d08..432d7ef2b 100644
+--- a/ggml/src/ggml-metal/ggml-metal.cpp
++++ b/ggml/src/ggml-metal/ggml-metal.cpp
+@@ -4,6 +4,7 @@
+ #include "ggml-backend-impl.h"
+ 
+ #include "ggml-metal-device.h"
++#include "ggml-metal-common.h"
+ #include "ggml-metal-fusion.h"
+ #include "ggml-metal-context.h"
+ #include "ggml-metal-ops.h"
+@@ -573,6 +574,10 @@ static void ggml_backend_metal_graph_optimize(ggml_backend_t backend, ggml_cgrap
+     // TQ step-2: step-2 decode fusions (GDNPREP / NGATED), no-op unless their env flags are set
+     ggml_metal_s2_plan(cgraph, params->user_data, params->add_alloc_dep);
+ 
++    // node moves that make the mat-vec epilogue / MoE tail / norm prologue groups contiguous (GGML_METAL_MV_EPI,
++    // GGML_METAL_MOE_TAIL, GGML_METAL_NORM_PRO); before the alloc deps below, which match the groups by their raw node sequence
++    ggml_graph_optimize_prepass(cgraph);
++
+     // keep the MoE weighted-reduction inputs alive until the fused output so the
+     // allocator cannot reuse them while the fused kernel is still reading them
+     ggml_metal_fusion_add_alloc_deps(params->user_data, params->add_alloc_dep, cgraph);
+diff --git a/ggml/src/ggml-metal/kernels/mul_mv.metal b/ggml/src/ggml-metal/kernels/mul_mv.metal
+index 067a5a214..17eb7a9b3 100644
+--- a/ggml/src/ggml-metal/kernels/mul_mv.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mv.metal
+@@ -215,6 +215,59 @@ constant short FC_mul_mv_r2    [[function_constant(FC_MUL_MV + 3)]];
+ constant short FC_mul_mv_r3    [[function_constant(FC_MUL_MV + 4)]];
+ constant bool  FC_mul_mv_split [[function_constant(FC_MUL_MV + 5)]];
+ 
++// mat-vec epilogue: up to two element-wise ops of the following graph nodes applied to each output
++// value before it is stored, with the same arithmetic as their own kernels (GGML_METAL_MV_EPI). Unset = no epilogue.
++constant short FC_mul_mv_epi0 [[function_constant(FC_MUL_MV + 10)]];
++constant short FC_mul_mv_epi1 [[function_constant(FC_MUL_MV + 11)]];
++constant short FC_mul_mv_epi2 [[function_constant(FC_MUL_MV + 12)]];
++constant bool  FC_mul_mv_epi_on = is_function_constant_defined(FC_mul_mv_epi0);
++
++#define MV_EPI_NONE  0
++#define MV_EPI_ADD   1 // v + o[i]   (o[0] if the operand is a single value)
++#define MV_EPI_MUL   2 // v * o[i]
++#define MV_EPI_SCALE 3 // s*v + b    (kernel_unary OP_UNARY_NUM_SCALE)
++#define MV_EPI_SILU  4 // v/(1 + exp(-v)) (kernel_unary OP_UNARY_NUM_SILU)
++#define MV_EPI_SIGM  6 // 1/(1 + exp(-v)) (kernel_unary OP_UNARY_NUM_SIGMOID)
++
++template<typename args_t>
++static inline float mv_epi_one(short op, float v, int i, args_t args, device const char * src2, bool second_scale) {
++    if (op == MV_EPI_ADD) {
++        const float o = ((device const float *) src2)[i*args.epi_os];
++        v = v + o;
++    } else if (op == MV_EPI_MUL) {
++        const float o = ((device const float *) src2)[i*args.epi_os];
++        v = v * o;
++    } else if (op == MV_EPI_SCALE) {
++        const float x = v;
++        v = second_scale ? args.epi_s2 * x + args.epi_b2 : args.epi_s * x + args.epi_b;
++    } else if (op == MV_EPI_SILU) {
++        const float x = v;
++        v = x / (1 + exp(-x));
++    } else if (op == MV_EPI_SIGM) {
++        const float x = v;
++        v = 1 / (1 + exp(-x));
++    }
++    return v;
++}
++
++// each op as its own kernel did it: an opaque value (xor with args.epi_z = 0) between the ops, so nothing fuses across them
++template<typename args_t>
++static inline float mv_epi(float v, int i, args_t args, device const char * src2) {
++    if (FC_mul_mv_epi_on) {
++        const short e2 = is_function_constant_defined(FC_mul_mv_epi2) ? FC_mul_mv_epi2 : 0;
++        v = mv_epi_one(FC_mul_mv_epi0, v, i, args, src2, false);
++        if (FC_mul_mv_epi1 != 0) {
++            v = as_type<float>(as_type<uint>(v) ^ args.epi_z);
++            v = mv_epi_one(FC_mul_mv_epi1, v, i, args, src2, FC_mul_mv_epi0 == MV_EPI_SCALE);
++        }
++        if (e2 != 0) {
++            v = as_type<float>(as_type<uint>(v) ^ args.epi_z);
++            v = mv_epi_one(e2, v, i, args, src2, FC_mul_mv_epi0 == MV_EPI_SCALE || FC_mul_mv_epi1 == MV_EPI_SCALE);
++        }
++    }
++    return v;
++}
++
+ template<typename block_q_type, short NR0, typename args_t>
+ void mul_vec_q_n_f32_impl(
+         args_t args,
+@@ -504,7 +557,7 @@ kernel void kernel_mul_mv_q5_0_f32(
+ // once and reused across the nr0 rows. Decode is 1 multiply + shift + mask per weight (W = 32: mulhi + mul).
+ #define TQD_WPL 2   // words per lane; the pair loader tqd_word2 below is written for exactly 2
+ template<typename block_t, int NLEV, int WB, int nr0, typename args_t>
+-void kernel_mul_mv_tqd_f32_impl(
++void kernel_mul_mv_tqd_f32_impl_epi(
+         args_t args,
+         device const char * src0,
+         device const char * src1,
+@@ -512,7 +565,8 @@ void kernel_mul_mv_tqd_f32_impl(
+         threadgroup  char * shmem,
+         uint3  tgpig,
+         ushort tiisg,
+-        ushort sgitg) {
++        ushort sgitg,
++        device const char * src2) {
+     const short NSG = FC_mul_mv_nsg;
+ 
+     const int nb = args.ne00/QK_TQD;
+@@ -591,21 +645,35 @@ void kernel_mul_mv_tqd_f32_impl(
+         const float tot = simd_sum(sumf[row]);
+ 
+         if (tiisg == 0 && first_row + row < args.ne01) {
+-            dst_f32[first_row + row] = tot;
++            dst_f32[first_row + row] = mv_epi(tot, first_row + row, args, src2);
+         }
+     }
+ }
+ 
++template<typename block_t, int NLEV, int WB, int nr0, typename args_t>
++void kernel_mul_mv_tqd_f32_impl(
++        args_t args,
++        device const char * src0,
++        device const char * src1,
++        device       char * dst,
++        threadgroup  char * shmem,
++        uint3  tgpig,
++        ushort tiisg,
++        ushort sgitg) {
++    kernel_mul_mv_tqd_f32_impl_epi<block_t, NLEV, WB, nr0, args_t>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg, nullptr);
++}
++
+ [[host_name("kernel_mul_mv_tq9_128_f32")]]
+ kernel void kernel_mul_mv_tq9_128_f32(
+         constant ggml_metal_kargs_mul_mv & args,
+         device const char * src0,
+         device const char * src1,
+         device       char * dst,
++        device const char * src2 [[buffer(4)]],
+         uint3  tgpig[[threadgroup_position_in_grid]],
+         ushort tiisg[[thread_index_in_simdgroup]],
+         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+-    kernel_mul_mv_tqd_f32_impl<block_tq9_128, 9, 16, N_R0_TQD, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
++    kernel_mul_mv_tqd_f32_impl_epi<block_tq9_128, 9, 16, N_R0_TQD, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg, src2);
+ }
+ 
+ [[host_name("kernel_mul_mv_tq27_128_f32")]]
+@@ -614,10 +682,11 @@ kernel void kernel_mul_mv_tq27_128_f32(
+         device const char * src0,
+         device const char * src1,
+         device       char * dst,
++        device const char * src2 [[buffer(4)]],
+         uint3  tgpig[[threadgroup_position_in_grid]],
+         ushort tiisg[[thread_index_in_simdgroup]],
+         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+-    kernel_mul_mv_tqd_f32_impl<block_tq27_128, 27, 24, N_R0_TQD, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
++    kernel_mul_mv_tqd_f32_impl_epi<block_tq27_128, 27, 24, N_R0_TQD, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg, src2);
+ }
+ 
+ [[host_name("kernel_mul_mv_tq81_128_f32")]]
+@@ -626,10 +695,11 @@ kernel void kernel_mul_mv_tq81_128_f32(
+         device const char * src0,
+         device const char * src1,
+         device       char * dst,
++        device const char * src2 [[buffer(4)]],
+         uint3  tgpig[[threadgroup_position_in_grid]],
+         ushort tiisg[[thread_index_in_simdgroup]],
+         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+-    kernel_mul_mv_tqd_f32_impl<block_tq81_128, 81, 32, N_R0_TQD, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
++    kernel_mul_mv_tqd_f32_impl_epi<block_tq81_128, 81, 32, N_R0_TQD, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg, src2);
+ }
+ 
+ 
+@@ -646,7 +716,7 @@ kernel void kernel_mul_mv_q5_1_f32(
+ }
+ 
+ template<short NR0, typename args_t>
+-void kernel_mul_mv_q8_0_f32_impl(
++void kernel_mul_mv_q8_0_f32_impl_epi(
+         args_t args,
+         device const char * src0,
+         device const char * src1,
+@@ -654,7 +724,8 @@ void kernel_mul_mv_q8_0_f32_impl(
+         threadgroup  char * shmem,
+         uint3  tgpig,
+         ushort tiisg,
+-        ushort sgitg) {
++        ushort sgitg,
++        device const char * src2) {
+     const short NSG = FC_mul_mv_nsg;
+ 
+     constexpr short NW = N_SIMDWIDTH;
+@@ -716,7 +787,55 @@ void kernel_mul_mv_q8_0_f32_impl(
+ 
+     device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
+ 
+-    helper_mv_reduce_and_write<NR0>(dst_f32, sumf, r0, args.ne01, tiisg, sgitg, shmem);
++    if (FC_mul_mv_epi_on) {
++        // helper_mv_reduce_and_write with the epilogue at the store (same reduction)
++        constexpr short NW = N_SIMDWIDTH;
++
++        threadgroup float * shmem_f32[NR0];
++
++        for (short row = 0; row < NR0; ++row) {
++            shmem_f32[row] = (threadgroup float *) shmem + NW*row;
++
++            if (sgitg == 0) {
++                shmem_f32[row][tiisg] = 0.0f;
++            }
++
++            sumf[row] = simd_sum(sumf[row]);
++        }
++
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        for (short row = 0; row < NR0; ++row) {
++            if (tiisg == 0) {
++                shmem_f32[row][sgitg] = sumf[row];
++            }
++        }
++
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        for (short row = 0; row < NR0 && r0 + row < args.ne01; ++row) {
++            float tot = simd_sum(shmem_f32[row][tiisg]);
++
++            if (tiisg == 0 && sgitg == 0) {
++                dst_f32[r0 + row] = mv_epi(tot, r0 + row, args, src2);
++            }
++        }
++    } else {
++        helper_mv_reduce_and_write<NR0>(dst_f32, sumf, r0, args.ne01, tiisg, sgitg, shmem);
++    }
++}
++
++template<short NR0, typename args_t>
++void kernel_mul_mv_q8_0_f32_impl(
++        args_t args,
++        device const char * src0,
++        device const char * src1,
++        device       char * dst,
++        threadgroup  char * shmem,
++        uint3  tgpig,
++        ushort tiisg,
++        ushort sgitg) {
++    kernel_mul_mv_q8_0_f32_impl_epi<NR0, args_t>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg, nullptr);
+ }
+ 
+ [[host_name("kernel_mul_mv_q8_0_f32")]]
+@@ -725,11 +844,12 @@ kernel void kernel_mul_mv_q8_0_f32(
+         device const char * src0,
+         device const char * src1,
+         device       char * dst,
++        device const char * src2 [[buffer(4)]],
+         threadgroup  char * shmem [[threadgroup(0)]],
+         uint3  tgpig[[threadgroup_position_in_grid]],
+         ushort tiisg[[thread_index_in_simdgroup]],
+         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+-    kernel_mul_mv_q8_0_f32_impl<N_R0_Q8_0, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
++    kernel_mul_mv_q8_0_f32_impl_epi<N_R0_Q8_0, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg, src2);
+ }
+ 
+ // mat-vec kernel processing in chunks of float4
+-- 
+2.54.0 (Apple Git-157)
+

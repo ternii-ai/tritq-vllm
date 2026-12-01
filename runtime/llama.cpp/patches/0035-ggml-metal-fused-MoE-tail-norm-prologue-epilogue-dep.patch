@@ -1,0 +1,96 @@
+From 6eaca71b2fb196f1b051e8fb0c9b8b3c25f56f15 Mon Sep 17 00:00:00 2001
+From: Wai Chung <351198037+ternii-ai@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 12:00:08 +0000
+Subject: [PATCH 35/44] ggml-metal: fused MoE tail / norm prologue / epilogue
+ deps only in small graphs
+
+GGML_METAL_FUSE_MAX_ROWS (default 32, =0: no limit). The alloc deps of
+0030 (mat-vec epilogue), 0032 (MoE tail) and 0033 (norm prologue) were
+added to every graph, the 2,048-token prompt graph included, where they
+keep 100-200 MB activations alive longer and raise the compute buffer:
+on the Qwen3.8-Flash-Next 16 GB line (-c 32768 -ub 2048) the projected
+Metal compute buffer went 873 -> 926 MiB, so -fit on a 16 GB MacBook Air
+moved one layer to the CPU and the answers changed. Now the MoE tail and
+the norm prologue fuse (and keep their inputs alive) only in graphs of
+at most 32 tokens; the epilogue deps only in one-token graphs, where the
+epilogue can run. A pattern that is skipped this way no longer hides the
+stock pattern at the same node from the alloc-dep pass (the stock fma
+MoE reduction keeps its deps, as in r9). Prompt graphs run the r9
+kernels, so the values are unchanged; decode and drafting graphs fuse as
+before. Compute buffer of that line: 866 MiB (r9 873).
+---
+ ggml/src/ggml-metal/ggml-metal-fusion.cpp | 30 +++++++++++++++++++++++
+ 1 file changed, 30 insertions(+)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.cpp b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+index 2a9174380..b667c5bf0 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+@@ -706,6 +706,26 @@ static bool ggml_metal_fusion_check_mul_mat_add(
+         (add->data == res->data || !ggml_metal_fusion_overlap(add, res));
+ }
+ 
++// GGML_METAL_FUSE_MAX_ROWS (default 32, =0: no limit): the MoE tail and norm prologue fusions (and their alloc deps) apply to graphs of at most
++// this many tokens. Their alloc deps keep inputs alive longer, which in a prompt graph (e.g. 2,048 tokens) raises the compute
++// buffer, while the fusions save nothing measurable there; decode and drafting graphs are far below the limit.
++static int64_t ggml_metal_fusion_max_rows(void) {
++    static int64_t v = -1;
++    if (v < 0) { const char * e = getenv("GGML_METAL_FUSE_MAX_ROWS"); v = e ? atoll(e) : 32; if (v <= 0) v = INT64_MAX; }
++    return v;
++}
++
++// tokens of the group that starts at node t (MoE tail / norm prologue: the experts or the HC post; mat-vec: its input rows)
++static int64_t ggml_metal_fusion_group_tokens(const ggml_tensor * t) {
++    switch (t->op) {
++        case GGML_OP_MUL:          return t->src[0] ? t->src[0]->ne[2] : 0;
++        case GGML_OP_DSV4_HC_POST: return t->ne[2]*t->ne[3];
++        case GGML_OP_MUL_MAT:      return t->src[1] ? t->src[1]->ne[1]*t->src[1]->ne[2]*t->src[1]->ne[3] : 0;
++        case GGML_OP_MUL_MAT_ID:   return t->src[1] ? t->src[1]->ne[2] : 0;
++        default:                   return 0;
++    }
++}
++
+ // ---- mat-vec epilogue -------------------------------
+ 
+ bool ggml_metal_fusion_mv_epi_enabled(void) {
+@@ -989,6 +1009,9 @@ static bool ggml_metal_fusion_check_moe_tail(
+     if (!ggml_metal_fusion_moe_tail_info(gf, node_idxs[idx], n_raw, &e, &w, a, &k, &t)) {
+         return false;
+     }
++    if (e->ne[2] > ggml_metal_fusion_max_rows()) {
++        return false;
++    }
+     if (mode == GGML_METAL_FUSION_FULL) {
+         const ggml_tensor * dst = gf->nodes[node_idxs[idx] + n_raw - 1];
+         if (!e->data || !w->data || !dst->data) {
+@@ -1101,6 +1124,7 @@ static bool ggml_metal_fusion_check_norm_pro(
+     // GGML_METAL_NORM_PRO=2: only the HC post prologue (the MoE reduction stays a multi-threadgroup kernel)
+     const int npro_mode = ggml_metal_fusion_norm_pro_mode();
+     if (npro_mode == 2 && info.moe) return false;
++    if (ggml_metal_fusion_group_tokens(gf->nodes[node_idxs[idx]]) > ggml_metal_fusion_max_rows()) return false;
+     if (mode == GGML_METAL_FUSION_FULL) {
+         // the threadgroups (one per stream row) read the inputs of every column while others write the outputs: the outputs may
+         // share no byte with an input, not even as an in-place reuse at the same address (the overlap check of the fusion
+@@ -1357,6 +1381,7 @@ static void ggml_metal_fusion_add_mv_epi_deps(
+     for (int i = 0; i < gf->n_nodes; ++i) {
+         ggml_tensor * mm = gf->nodes[i];
+         if (mm->op != GGML_OP_MUL_MAT || !mm->src[0] || !ggml_metal_mv_epi_type_ok(mm->src[0]->type)) continue;
++        if (ggml_metal_fusion_group_tokens(mm) != 1) continue; // the epilogue runs in the one-token mat-vec only
+         std::vector<ggml_tensor *> keep = { mm->src[1] };
+         const ggml_tensor * prev = mm;
+         ggml_tensor * last = nullptr;
+@@ -1405,6 +1430,11 @@ void ggml_metal_fusion_add_alloc_deps(
+                         (ggml_metal_fusion_norm_pro_mode() == 2 && fusion.ops_all[0] == GGML_OP_MUL))) {
+                 continue;
+             }
++            // the decode-only fusions keep nothing alive in graphs they cannot fuse in (the stock pattern at this node still does)
++            if ((fusion.id == GGML_METAL_FUSION_MOE_TAIL || fusion.id == GGML_METAL_FUSION_NORM_PRO) &&
++                ggml_metal_fusion_group_tokens(gf->nodes[i]) > ggml_metal_fusion_max_rows()) {
++                continue;
++            }
+             if (ggml_metal_fusion_match_raw_pattern(gf, i, fusion.ops_all)) {
+                 // an op-only match must also be the real data flow of the group
+                 if (fusion.id == GGML_METAL_FUSION_MOE_TAIL) {
+-- 
+2.54.0 (Apple Git-157)
+

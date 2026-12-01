@@ -1,0 +1,55 @@
+From 3182d876325cfe3514a97a544a9f90e28f8011e2 Mon Sep 17 00:00:00 2001
+From: Wai Chung <351198037+ternii-ai@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 06:42:52 +0000
+Subject: [PATCH 41/44] llama-bench: decode loop in the generation test
+ (LLAMA_DECLOOP)
+
+With LLAMA_DECLOOP set, tg runs on the one-step-ahead loop (each token's input is the GPU argmax of the previous one).
+---
+ tools/llama-bench/llama-bench.cpp | 30 ++++++++++++++++++++++++++++++
+ 1 file changed, 30 insertions(+)
+
+diff --git a/tools/llama-bench/llama-bench.cpp b/tools/llama-bench/llama-bench.cpp
+index 96ae4870f..6dadeb6d2 100644
+--- a/tools/llama-bench/llama-bench.cpp
++++ b/tools/llama-bench/llama-bench.cpp
+@@ -2207,6 +2207,36 @@ static bool test_gen(llama_context * ctx, int n_gen, int n_threads) {
+     common_batch batch(ctx);
+     llama_pos pos = llama_memory_seq_pos_max(llama_get_memory(ctx), 0) + 1;
+ 
++    // (tr decode loop) LLAMA_DECLOOP=1: each token's input is the GPU argmax of the previous one, queued before the previous
++    // one is read (no sampling, as in the regular path, which feeds random tokens)
++    static const bool use_dl = getenv("LLAMA_DECLOOP") != nullptr && atoi(getenv("LLAMA_DECLOOP")) != 0;
++    if (use_dl && n_gen > 1 && llama_decloop_available(ctx)) {
++        llama_decloop_set(ctx, true);
++        batch.clear();
++        batch.add(token, pos++, 0, true);
++        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
++            fprintf(stderr, "%s: failed to decode generation batch\n", __func__);
++            llama_decloop_set(ctx, false);
++            return false;
++        }
++        bool ok = true;
++        for (int i = 1; i < n_gen && ok; i++) {
++            ok = llama_decloop_submit(ctx, pos++, 0) == 0;
++            llama_decloop_go(ctx, llama_decloop_wait(ctx));
++            if (ok) {
++                llama_decloop_keep(ctx, 0);
++            }
++        }
++        while (llama_decloop_n_pending(ctx) > 0) {
++            llama_decloop_wait(ctx);
++        }
++        llama_decloop_set(ctx, false);
++        if (!ok) {
++            fprintf(stderr, "%s: decode loop submit failed\n", __func__);
++        }
++        return ok;
++    }
++
+     for (int i = 0; i < n_gen; i++) {
+         batch.clear();
+         batch.add(token, pos++, 0, true);
+-- 
+2.54.0 (Apple Git-157)
+

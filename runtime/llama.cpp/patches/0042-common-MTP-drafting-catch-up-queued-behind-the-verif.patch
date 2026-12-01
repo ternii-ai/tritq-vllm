@@ -1,0 +1,170 @@
+From 1f6bfc87cf70d16a1006a0fec59e64d47e44f086 Mon Sep 17 00:00:00 2001
+From: Wai Chung <351198037+ternii-ai@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 06:42:52 +0000
+Subject: [PATCH 42/44] common: MTP drafting: catch-up queued behind the verify
+ batch, state rows copied on the GPU (LLAMA_DECLOOP)
+
+With LLAMA_DECLOOP set, the MTP drafter's catch-up decode for a one-sequence batch takes its state rows straight from the
+target's h_nextn on the GPU (llama_decloop_h_from), so it can be queued before the target batch has finished; the host
+copies of those rows (verify_h, pending_h) are made later, in common_speculative_flush() (accept, draft, and before the
+next target decode, after waiting for the draft context). Same rows, same graphs: the drafts and the output do not change.
+---
+ common/speculative.cpp | 92 ++++++++++++++++++++++++++++++++++++++++++
+ common/speculative.h   |  3 ++
+ 2 files changed, 95 insertions(+)
+
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index d8afd4095..fb95f61fb 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -206,6 +206,9 @@ struct common_speculative_impl {
+ 
+     virtual bool process(const common_batch & batch) = 0;
+ 
++    // (tr decode loop) make the host copies a deferred process() left pending (before the next target decode)
++    virtual void flush() {}
++
+     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
+ 
+     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
+@@ -1466,6 +1469,46 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     std::vector<int>                i_last;
+     std::vector<std::vector<float>> chain_h;
+ 
++    // (tr decode loop) LLAMA_DECLOOP: the catch-up decode takes its state rows on the GPU from the target's h_nextn (no CPU read,
++    // so it is queued before the target batch has finished); verify_h / pending_h are copied to the host later, by flush()
++    bool h_dev        = false;
++    bool h_dev_pending = false;
++    std::vector<float> h_dummy;
++
++    bool h_copy_inflight = false; // a GPU copy of the target's rows is queued on the draft context
++
++    // before the next target decode: its CPU input copies may reuse the compute-buffer memory a queued row copy still reads
++    void flush() override {
++        if (h_copy_inflight) {
++            llama_synchronize(this->params.ctx_dft);
++            h_copy_inflight = false;
++        }
++        flush_host();
++    }
++
++    // the host copies of the rows a deferred catch-up used (reads the target's outputs; no wait for the draft context)
++    void flush_host() {
++        if (!h_dev_pending) {
++            return;
++        }
++        h_dev_pending = false;
++        auto * ctx_tgt = this->params.ctx_tgt;
++        const size_t row_bytes = (size_t) n_embd * sizeof(float);
++        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++            if (i_batch_end[seq_id] < 0) {
++                continue;
++            }
++            const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
++            verify_h_rows[seq_id] = n_rows;
++            verify_h[seq_id].resize((size_t) n_rows * n_embd);
++            for (int32_t i = 0; i < n_rows; ++i) {
++                const float * h = llama_get_embeddings_nextn_ith(ctx_tgt, i_batch_beg[seq_id] + i);
++                std::memcpy(verify_h[seq_id].data() + (size_t) i * n_embd, h, row_bytes);
++            }
++            std::memcpy(pending_h[seq_id].data(), verify_h[seq_id].data() + (size_t) (n_rows - 1) * n_embd, row_bytes);
++        }
++    }
++
+     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
+         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
+         , params(params.draft)
+@@ -1608,6 +1651,41 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+ 
+         const size_t row_bytes = (size_t) n_embd * sizeof(float);
+ 
++        // (tr decode loop) one sequence, one head: the catch-up's rows 1.. come from the target's h_nextn on the GPU
++        {
++            static const bool dl_env = getenv("LLAMA_DECLOOP") != nullptr && atoi(getenv("LLAMA_DECLOOP")) != 0;
++            h_dev = false;
++            if (dl_env && n_seq == 1 && !is_mem_shared && !chain_heads && i_batch_beg[0] == 0 && i_batch_end[0] == n_tokens - 1) {
++                bool tok_only = true;
++                for (int k = 0; k < n_tokens; ++k) {
++                    tok_only = tok_only && batch_in.tokens[k].id != LLAMA_TOKEN_NULL;
++                }
++                if (tok_only) {
++                    if (h_dummy.size() != (size_t) n_embd) {
++                        h_dummy.assign(n_embd, 0.0f);
++                    }
++                    batch.clear();
++                    for (int k = 0; k < n_tokens; ++k) {
++                        const auto & t = batch_in.tokens[k];
++                        const int32_t idx = batch.add(t.id, t.pos[0], 0, false);
++                        // row 0 pairs with the pending row of the previous batch (host); the others are overwritten on the GPU
++                        batch.set_embd_state(idx, { k == 0 ? pending_h[0].data() : h_dummy.data(), 1, (size_t) n_embd });
++                    }
++                    h_dev = n_tokens == 1 || llama_decloop_h_from(ctx_dft, ctx_tgt, 1, 0, n_tokens - 1);
++                    h_copy_inflight = h_copy_inflight || (h_dev && n_tokens > 1);
++                }
++            }
++            if (h_dev) {
++                const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
++                if (rc != 0) {
++                    SPC_ERR("llama_process(ctx_dft) failed rc=%d (pos=%d)\n", (int) rc, (int) batch_in.tokens[0].pos[0]);
++                    return false;
++                }
++                h_dev_pending = true;
++                return true;
++            }
++        }
++
+         // if kv is shared with target (e.g Gemma4), then we can skip this catch-up decode
+         if (!is_mem_shared) {
+             batch.clear();
+@@ -1691,6 +1769,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     }
+ 
+     void draft(common_speculative_draft_params_vec & dparams) override {
++        // (tr decode loop) the host copies of a deferred catch-up (pending_h) first
++        flush_host();
++
+         auto & ctx_dft = params.ctx_dft;
+ 
+         batch.clear();
+@@ -1861,6 +1942,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             return;
+         }
+ 
++        flush_host();
++
+         const int32_t n_rows = verify_h_rows[seq_id];
+         if (n_rows <= 0) {
+             return;
+@@ -2903,6 +2986,15 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
+     }
+ }
+ 
++void common_speculative_flush(common_speculative * spec) {
++    if (spec == nullptr) {
++        return;
++    }
++    for (auto & impl : spec->impls) {
++        impl->flush();
++    }
++}
++
+ bool common_speculative_process(common_speculative * spec, const common_batch & batch) {
+     bool result = true;
+ 
+diff --git a/common/speculative.h b/common/speculative.h
+index a59846829..606711b1a 100644
+--- a/common/speculative.h
++++ b/common/speculative.h
+@@ -89,6 +89,9 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
+ // process the batch and update the internal state of the speculative context
+ bool common_speculative_process(common_speculative * spec, const common_batch & batch);
+ 
++// (tr decode loop) host copies a process() deferred (call before the next target decode)
++void common_speculative_flush(common_speculative * spec);
++
+ // generate drafts for the sequences specified with `common_speculative_get_draft_params`
+ void common_speculative_draft(common_speculative * spec);
+ 
+-- 
+2.54.0 (Apple Git-157)
+

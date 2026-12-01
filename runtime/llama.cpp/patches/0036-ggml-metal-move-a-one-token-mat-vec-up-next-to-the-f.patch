@@ -1,0 +1,158 @@
+From 007461d5e326341cfb69136060c0e19827fa022b Mon Sep 17 00:00:00 2001
+From: Wai Chung <351198037+ternii-ai@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 12:00:09 +0000
+Subject: [PATCH 36/44] ggml-metal: move a one-token mat-vec up next to the
+ first one reading its input
+
+GGML_METAL_MV_HOIST (on by default, =0 turns it off). A graph prepass
+moves a one-token mat-vec up to right behind the first earlier mat-vec
+that reads the same input vector, so both run in one concurrent stage:
+the DeltaNet z projection joins qkv / alpha / beta, the shared-expert
+gate / up / gate_inp join the router. Only the order changes (the moved
+node reads a weight and an input made before the anchor, and nothing in
+between may write that input); prompt graphs are not touched. Decode
+barriers per token: 35B 546 -> 515, 180B 1322 -> 1235.
+The hoisted z output lives longer, which let the allocator place the
+GGML_METAL_CONV_SSM output over the conv input on 9 of 30 layers (the
+fused kernel then refused and ran unfused); under MV_HOIST the conv
+inputs are kept alive until the conv output is written.
+Measured alone (burst, 4 interleaved passes, M5 Max, on 0028-0034): 35B x1.004
+[0.989-1.015], 180B x1.018 [1.011-1.036].
+---
+ ggml/src/ggml-metal/ggml-metal-common.cpp | 50 +++++++++++++++++++++++
+ ggml/src/ggml-metal/ggml-metal-common.h   |  3 ++
+ ggml/src/ggml-metal/ggml-metal-ops.cpp    | 27 ++++++++++--
+ 3 files changed, 77 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-common.cpp b/ggml/src/ggml-metal/ggml-metal-common.cpp
+index a9bc8bb0a..39126d50a 100644
+--- a/ggml/src/ggml-metal/ggml-metal-common.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-common.cpp
+@@ -843,8 +843,58 @@ static void ggml_metal_graph_moe_pull(ggml_cgraph * gf) {
+     for (int i = 0; i < n; ++i) gf->nodes[i] = nodes[i];
+ }
+ 
++
++// GGML_METAL_MV_HOIST (on by default, =0 turns it off): in a one-token graph, move a mat-vec up to right behind the first
++// earlier mat-vec that reads the same input vector, so that both run in one concurrent stage (e.g. the DeltaNet z projection
++// next to qkv, the shared-expert gate/up next to the router). Only the order changes: the moved node reads a weight and an input
++// produced before the anchor, and nothing in between may write that input.
++int ggml_metal_mv_hoist_enabled(void) {
++    static int on = -1;
++    if (on < 0) { const char * e = getenv("GGML_METAL_MV_HOIST"); on = e ? atoi(e) : 1; }
++    return on;
++}
++
++static void ggml_metal_graph_mv_hoist(ggml_cgraph * gf, bool only_glu) {
++    GGML_UNUSED(only_glu);
++    const int n = gf->n_nodes;
++    constexpr int N_WINDOW = 256;
++    constexpr uint32_t S2_FLAGS = (1u << 24) | (1u << 25) | (1u << 26) | (1u << 27) | (1u << 28);
++    std::vector<ggml_tensor *> nodes(gf->nodes, gf->nodes + n);
++    const auto & is_mv = [](const ggml_tensor * t) {
++        return t->op == GGML_OP_MUL_MAT && t->src[0] && t->src[1] && t->src[0]->op == GGML_OP_NONE && t->src[0]->view_src == nullptr &&
++               t->src[1]->type == GGML_TYPE_F32 && t->type == GGML_TYPE_F32 && ggml_nrows(t->src[1]) == 1;
++    };
++    for (int i = 0; i < n; ++i) {
++        ggml_tensor * m = nodes[i];
++        if (!is_mv(m) || (m->flags & S2_FLAGS) || !(m->flags & GGML_TENSOR_FLAG_COMPUTE)) continue;
++        const ggml_tensor * in = mv_pull_strip(m->src[1]);
++        int a = -1;
++        for (int k = std::max(0, i - N_WINDOW); k < i; ++k) {
++            const ggml_tensor * t = nodes[k];
++            if (is_mv(t) && mv_pull_strip(t->src[1]) == in) { a = k; break; }
++        }
++        if (a < 0 || a == i - 1) continue;
++        // nodes between the anchor and m: none may write the input, and m's input chain (views) must exist before the anchor
++        const ggml_tensor * rin = mv_pull_root(m->src[1]);
++        bool ok = true;
++        for (int k = a + 1; k < i && ok; ++k) {
++            const ggml_tensor * t = nodes[k];
++            if (t == m->src[1]) { ok = false; break; }   // the view m reads is made in between
++            if (ggml_op_is_empty(t->op)) continue;
++            if (t == rin || mv_pull_root(t) == rin) ok = false;
++        }
++        if (!ok) continue;
++        nodes.erase(nodes.begin() + i);
++        nodes.insert(nodes.begin() + a + 1, m);
++    }
++    for (int i = 0; i < n; ++i) gf->nodes[i] = nodes[i];
++}
++
+ // node moves that make fusable groups contiguous; must run before the fusion alloc deps are collected
+ void ggml_graph_optimize_prepass(ggml_cgraph * gf) {
++    if (ggml_metal_mv_hoist_enabled()) {
++        ggml_metal_graph_mv_hoist(gf, false);
++    }
+     if (ggml_metal_fusion_mv_epi_enabled()) {
+         ggml_metal_graph_mv_pull(gf);
+     }
+diff --git a/ggml/src/ggml-metal/ggml-metal-common.h b/ggml/src/ggml-metal/ggml-metal-common.h
+index 8f845df7e..ff23f8251 100644
+--- a/ggml/src/ggml-metal/ggml-metal-common.h
++++ b/ggml/src/ggml-metal/ggml-metal-common.h
+@@ -49,6 +49,9 @@ bool ggml_mem_ranges_check(ggml_mem_ranges_t mrs, const struct ggml_tensor * ten
+ // note: this implementation is generic and not specific to metal
+ //       if it proves to work well, we can start using it for other backends in the future
+ void ggml_graph_optimize(struct ggml_cgraph * gf);
++// GGML_METAL_MV_HOIST: mat-vecs moved up next to the first mat-vec reading the same input
++int ggml_metal_mv_hoist_enabled(void);
++
+ void ggml_graph_optimize_prepass(struct ggml_cgraph * gf);
+ 
+ // mat-mat vs mat-vec dispatch; used by both supports_op and ggml_metal_op_mul_mat*
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index ee4735a43..da274e185 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -6588,6 +6588,13 @@ static bool s2_in_cache(const ggml_tensor * t) {
+ //   GET_ROWS(conv cache, ids) -> CONCAT(state, new token) -> CPY(last km1 columns -> cache row)
+ // becomes one kernel at the CONCAT (GET_ROWS and CPY emit nothing). The CPY node is kept in op_params[2..3] of the CONCAT.
+ // As for the state read-through, the ids stay alive until the CONCAT in every graph with this pattern.
++// GGML_METAL_CONV_SSM (on by default, =0 turns it off)
++static int s2_conv_ssm_on() {
++    static int v = -1;
++    if (v < 0) { const char * e = getenv("GGML_METAL_CONV_SSM"); v = e ? atoi(e) : 1; }
++    return v;
++}
++
+ static int s2_plan_convrs(ggml_cgraph * gf, void * user_data, void (*add_alloc_dep)(void *, struct ggml_tensor *, struct ggml_tensor *)) {
+     int n_ok = 0;
+     for (int i = 0; i < gf->n_nodes; ++i) {
+@@ -6636,6 +6643,22 @@ static int s2_plan_convrs(ggml_cgraph * gf, void * user_data, void (*add_alloc_d
+         c->flags   |= GGML_METAL_S2_CONVRS;
+         memcpy((char *) c->op_params + 8, &cpy, sizeof(cpy));
+         n_ok++;
++        // GGML_METAL_CONV_SSM: the fused kernel reads the new token and writes the conv output in one pass, so the output (of the
++        // SSM_CONV, or of the SILU behind it) may not take the memory of the new token or of the concat. With GGML_METAL_MV_HOIST
++        // the mat-vec outputs live longer and the allocator does place it there; keep both alive until then.
++        if (add_alloc_dep && s2_conv_ssm_on() && ggml_metal_mv_hoist_enabled() && it != s2_consumers.end()) {
++            for (const ggml_tensor * nj : it->second) {
++                if (nj->op != GGML_OP_SSM_CONV || nj->src[0] != c) continue;
++                ggml_tensor * last = (ggml_tensor *) nj;
++                auto it2 = s2_consumers.find(nj);
++                if (it2 != s2_consumers.end() && it2->second.size() == 1) {
++                    const ggml_tensor * u = it2->second[0];
++                    if (u->op == GGML_OP_UNARY && ggml_get_unary_op(u) == GGML_UNARY_OP_SILU && u->src[0] == nj) last = (ggml_tensor *) u;
++                }
++                add_alloc_dep(user_data, (ggml_tensor *) x1, last);
++                add_alloc_dep(user_data, c, last);
++            }
++        }
+     }
+     return n_ok;
+ }
+@@ -6655,9 +6678,7 @@ int ggml_metal_op_s2_conv_cat(ggml_metal_op_t ctx, int idx) {
+     args.nb11     = x1->nb[1];
+     args.nb1      = c->nb[1];
+     // GGML_METAL_CONV_SSM: the one-token SSM_CONV (+ SILU) that reads this concat runs in the same kernel
+-    static int conv_ssm = -1;
+-    if (conv_ssm < 0) { const char * e = getenv("GGML_METAL_CONV_SSM"); conv_ssm = e ? atoi(e) : 1; }
+-    if (conv_ssm && ctx->use_fusion() && args.km1 == 3 && c->ne[0] == 4) {
++    if (s2_conv_ssm_on() && ctx->use_fusion() && args.km1 == 3 && c->ne[0] == 4) {
+         int j = idx + 1;
+         while (j < ctx->n_nodes() && (ctx->node(j)->flags & GGML_METAL_S2_ELIDE)) j++;
+         ggml_tensor * sc = j < ctx->n_nodes() ? ctx->node(j) : nullptr;
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,320 @@
+From 8611777b524f08f7f767beb000e45895206223ac Mon Sep 17 00:00:00 2001
+From: Wai Chung <351198037+ternii-ai@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 06:42:52 +0000
+Subject: [PATCH 39/44] ggml-metal: decode loop host support (single-blit
+ same-queue copies, completed-buffer pruning, parked pre-encode, host gate)
+
+GGML_METAL_DECLOOP=1 (set together with LLAMA_DECLOOP): a copy between two tensors of the same context is one blit command
+buffer; async copies keep their wrapper buffers alive through the command buffer instead of buf_refs, and completed extra
+command buffers are released on every event record (a loop that never synchronizes would grow both without bound); the
+pre-encoded command buffer of the other of two alternating graphs is parked instead of dropped. GGML_METAL_EVENT_SPIN=1
+polls in event_synchronize. A host-opened gate (ggml_backend_metal_gate_arm / _gate_open) for the gated loop mode.
+No effect on results; all off by default.
+---
+ ggml/src/ggml-metal/ggml-metal-context.h |   3 +
+ ggml/src/ggml-metal/ggml-metal-context.m | 158 ++++++++++++++++++++++-
+ ggml/src/ggml-metal/ggml-metal-device.m  |   8 ++
+ ggml/src/ggml-metal/ggml-metal.cpp       |  10 ++
+ 4 files changed, 177 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-context.h b/ggml/src/ggml-metal/ggml-metal-context.h
+index f9f668534..dc3019048 100644
+--- a/ggml/src/ggml-metal/ggml-metal-context.h
++++ b/ggml/src/ggml-metal/ggml-metal-context.h
+@@ -35,6 +35,9 @@ ggml_metal_event_t ggml_metal_get_ev_cpy(ggml_metal_t ctx);
+ // signals from another thread once the experts of the layer are in place (see llama-moe-cache.cpp)
+ uint64_t ggml_metal_moe_signal_point(ggml_metal_t ctx);
+ uint64_t ggml_metal_moe_wait_point  (ggml_metal_t ctx);
++// (tr decode loop) gate: the next queued work waits until the host opens the gate (one shared event per context)
++uint64_t ggml_metal_gate_arm (ggml_metal_t ctx);
++void     ggml_metal_gate_open(ggml_metal_t ctx, uint64_t value);
+ void     ggml_metal_moe_host_wait   (uint64_t value, int spin);
+ void     ggml_metal_moe_host_signal (uint64_t value);
+ void     ggml_metal_moe_mark(ggml_metal_t ctx, uint64_t * v_done, uint64_t * v_go);
+diff --git a/ggml/src/ggml-metal/ggml-metal-context.m b/ggml/src/ggml-metal/ggml-metal-context.m
+index 85a5f63d9..ecbf38d1f 100644
+--- a/ggml/src/ggml-metal/ggml-metal-context.m
++++ b/ggml/src/ggml-metal/ggml-metal-context.m
+@@ -97,6 +97,23 @@
+     uint64_t               graph_gen;
+     int64_t                pre_hits;
+     int64_t                pre_miss;
++
++    // (tr decode loop) GGML_METAL_DECLOOP: the loop alternates two graphs (one per lane); the pre-encoded command buffer of the
++    // other lane's graph is parked here instead of being dropped
++    struct {
++        id<MTLCommandBuffer>   cb;
++        struct ggml_cgraph *   gf;
++        struct ggml_tensor **  nodes;
++        int                    n_nodes;
++        uint8_t *              snap;
++        size_t                 snap_n;
++        size_t                 snap_cap;
++        uint64_t               gen;
++    } pre_park;
++
++    // (tr decode loop) host-opened gate, see ggml_metal_gate_arm()
++    id<MTLSharedEvent> gate_ev;
++    uint64_t           gate_v;
+ };
+ 
+ // (tq expert cache) MoE expert cache, asynchronous in-buffer mode: every graph_compute is ONE command buffer that starts with a
+@@ -410,6 +427,16 @@ void ggml_metal_free(ggml_metal_t ctx) {
+         ctx->pre_cb = nil;
+     }
+     free(ctx->pre_snap);
++    if (ctx->pre_park.cb) {
++        [ctx->pre_park.cb release];
++        ctx->pre_park.cb = nil;
++    }
++    free(ctx->pre_park.snap);
++    if (ctx->gate_ev != nil) {
++        ctx->gate_ev.signaledValue = ctx->gate_v; // never leave queued work behind a closed gate
++        [ctx->gate_ev release];
++        ctx->gate_ev = nil;
++    }
+     if (ctx->pre_hits || ctx->pre_miss) {
+         GGML_LOG_INFO("%s: pre-encoded graphs used %lld, discarded %lld\n", __func__, (long long) ctx->pre_hits, (long long) ctx->pre_miss);
+     }
+@@ -542,6 +569,52 @@ static struct ggml_metal_buffer_id ggml_metal_get_buffer_id(const struct ggml_te
+     return ggml_metal_buffer_get_id(buffer->context, t);
+ }
+ 
++// (tr decode loop) GGML_METAL_DECLOOP=1 (set by llama with LLAMA_DECLOOP): a decode loop that never synchronizes the backend would
++// grow cmd_bufs_ext / buf_refs without bound. In this mode the async copies keep their wrapper buffers alive through the command
++// buffer's completion handler instead of buf_refs, and completed extra command buffers are released from the front of the list
++// whenever an event is recorded (they complete in queue order).
++static bool ggml_metal_decloop_on(void) {
++    static int v = -1;
++    if (v < 0) { const char * e = getenv("GGML_METAL_DECLOOP"); v = e ? (atoi(e) != 0) : 0; }
++    return v;
++}
++
++static void ggml_metal_keep_until_done(ggml_metal_t ctx, id<MTLCommandBuffer> cmd_buf, id<MTLBuffer> buf) {
++    if (ggml_metal_decloop_on()) {
++        [buf retain];
++        [cmd_buf addCompletedHandler:^(id<MTLCommandBuffer> cb) {
++            (void) cb;
++            @autoreleasepool { [buf release]; }
++        }];
++    } else {
++        [ctx->buf_refs addObject:buf];
++    }
++}
++
++static void ggml_metal_prune_ext(ggml_metal_t ctx) {
++    NSUInteger n_done = 0;
++    while (n_done < ctx->cmd_bufs_ext.count) {
++        id<MTLCommandBuffer> cmd_buf = ctx->cmd_bufs_ext[n_done];
++        const MTLCommandBufferStatus status = [cmd_buf status];
++        if (status == MTLCommandBufferStatusError) {
++            GGML_LOG_ERROR("%s: error: %s\n", __func__, [[cmd_buf error].localizedDescription UTF8String]);
++            ctx->has_error = true;
++            break;
++        }
++        if (status != MTLCommandBufferStatusCompleted) {
++            break;
++        }
++        if (cmd_buf == ctx->cmd_buf_last) {
++            break; // keep the last one for synchronize()
++        }
++        [cmd_buf release];
++        n_done++;
++    }
++    if (n_done > 0) {
++        [ctx->cmd_bufs_ext removeObjectsInRange:NSMakeRange(0, n_done)];
++    }
++}
++
+ void ggml_metal_set_tensor_async(ggml_metal_t ctx, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+     @autoreleasepool {
+         // wrap the source data into a Metal buffer
+@@ -572,9 +645,9 @@ void ggml_metal_set_tensor_async(ggml_metal_t ctx, struct ggml_tensor * tensor,
+                            size:size];
+ 
+         [encoder endEncoding];
++        ggml_metal_keep_until_done(ctx, cmd_buf, buf_src);
+         [cmd_buf commit];
+ 
+-        [ctx->buf_refs addObject:buf_src];
+         [buf_src release];
+ 
+         // do not wait here for completion
+@@ -618,9 +691,9 @@ void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * te
+                            size:size];
+ 
+         [encoder endEncoding];
++        ggml_metal_keep_until_done(ctx, cmd_buf, buf_dst);
+         [cmd_buf commit];
+ 
+-        [ctx->buf_refs addObject:buf_dst];
+         [buf_dst release];
+ 
+         // do not wait here for completion
+@@ -643,6 +716,24 @@ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, con
+             return false;
+         }
+ 
++        if (ctx_src == ctx_dst && ggml_metal_decloop_on()) {
++            // (tr decode loop) same backend, same queue: one blit, ordered after everything queued so far
++            id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx_src->dev);
++            id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
++            id<MTLBlitCommandEncoder> encoder = [cmd_buf blitCommandEncoder];
++            [encoder copyFromBuffer:bid_src.metal
++                       sourceOffset:bid_src.offs
++                           toBuffer:bid_dst.metal
++                  destinationOffset:bid_dst.offs
++                               size:ggml_nbytes(src)];
++            [encoder endEncoding];
++            [cmd_buf commit];
++            [ctx_src->cmd_bufs_ext addObject:cmd_buf];
++            ctx_src->cmd_buf_last = cmd_buf;
++            [cmd_buf retain];
++            return true;
++        }
++
+         id<MTLCommandQueue> dst_queue = ggml_metal_device_get_queue(ctx_dst->dev);
+         id<MTLCommandBuffer> sync_cmd_buf = [dst_queue commandBuffer];
+ 
+@@ -780,6 +871,27 @@ static bool ggml_metal_snap_same(ggml_metal_t ctx, const struct ggml_cgraph * gf
+     return true;
+ }
+ 
++// swap the active pre-encode state with the parked one
++static void ggml_metal_preenc_swap_park(ggml_metal_t ctx) {
++    id<MTLCommandBuffer>  cb       = ctx->pre_cb;      ctx->pre_cb      = ctx->pre_park.cb;       ctx->pre_park.cb       = cb;
++    struct ggml_cgraph *  gf       = ctx->pre_gf;      ctx->pre_gf      = ctx->pre_park.gf;       ctx->pre_park.gf       = gf;
++    struct ggml_tensor ** nodes    = ctx->pre_nodes;   ctx->pre_nodes   = ctx->pre_park.nodes;    ctx->pre_park.nodes    = nodes;
++    int                   n_nodes  = ctx->pre_n_nodes; ctx->pre_n_nodes = ctx->pre_park.n_nodes;  ctx->pre_park.n_nodes  = n_nodes;
++    uint8_t *             snap     = ctx->pre_snap;    ctx->pre_snap    = ctx->pre_park.snap;     ctx->pre_park.snap     = snap;
++    size_t                snap_n   = ctx->pre_snap_n;  ctx->pre_snap_n  = ctx->pre_park.snap_n;   ctx->pre_park.snap_n   = snap_n;
++    size_t                snap_cap = ctx->pre_snap_cap;ctx->pre_snap_cap= ctx->pre_park.snap_cap; ctx->pre_park.snap_cap = snap_cap;
++    uint64_t              gen      = ctx->pre_gen;     ctx->pre_gen     = ctx->pre_park.gen;      ctx->pre_park.gen      = gen;
++}
++
++static void ggml_metal_preenc_drop_park(ggml_metal_t ctx) {
++    if (ctx->pre_park.cb) {
++        [ctx->pre_park.cb release];
++        ctx->pre_park.cb = nil;
++        ctx->pre_miss++;
++    }
++    ctx->pre_park.gf = NULL;
++}
++
+ static void ggml_metal_preenc_drop(ggml_metal_t ctx) {
+     if (ctx->pre_cb) {
+         [ctx->pre_cb release];
+@@ -853,6 +965,16 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+     }
+ 
+     const bool preenc = ggml_metal_preenc_on(ctx);
++    if (preenc && ggml_metal_decloop_on() && ctx->pre_gf != gf) {
++        if (ctx->pre_park.cb && ctx->pre_park.gf == gf) {
++            // this graph's pre-encoded command buffer was parked: make it active, park the other one
++            ggml_metal_preenc_swap_park(ctx);
++        } else if (ctx->pre_cb) {
++            // keep the other graph's pre-encoded command buffer for its next turn
++            ggml_metal_preenc_drop_park(ctx);
++            ggml_metal_preenc_swap_park(ctx);
++        }
++    }
+     if (ctx->pre_cb) {
+         if (preenc && ctx->pre_gf == gf && ctx->pre_nodes == gf->nodes && ctx->pre_n_nodes == gf->n_nodes && ctx->pre_gen == ctx->graph_gen &&
+             ggml_metal_snap_same(ctx, gf)) {
+@@ -1072,6 +1194,7 @@ void ggml_metal_graph_optimize(ggml_metal_t ctx, struct ggml_cgraph * gf) {
+ 
+     // a (re)split graph invalidates any pre-encoded command buffer
+     ggml_metal_preenc_drop(ctx);
++    ggml_metal_preenc_drop_park(ctx);
+     ctx->graph_gen++;
+ 
+     if (ctx->use_graph_optimize) {
+@@ -1090,6 +1213,10 @@ void ggml_metal_event_record(ggml_metal_t ctx, ggml_metal_event_t ev) {
+ 
+         [cmd_buf commit];
+ 
++        if (ggml_metal_decloop_on()) {
++            ggml_metal_prune_ext(ctx);
++        }
++
+         [ctx->cmd_bufs_ext addObject:cmd_buf];
+         ctx->cmd_buf_last = cmd_buf;
+ 
+@@ -1220,6 +1347,33 @@ void ggml_metal_moe_host_signal(uint64_t value) {
+     }
+ }
+ 
++uint64_t ggml_metal_gate_arm(ggml_metal_t ctx) {
++    @autoreleasepool {
++        if (ctx->gate_ev == nil) {
++            id<MTLDevice> device = (id<MTLDevice>) ggml_metal_device_get_obj(ctx->dev);
++            ctx->gate_ev = [device newSharedEvent];
++            ctx->gate_v  = 0;
++        }
++        id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
++        id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
++        const uint64_t v = ++ctx->gate_v;
++        [cmd_buf encodeWaitForEvent:ctx->gate_ev value:v];
++        [cmd_buf commit];
++        [ctx->cmd_bufs_ext addObject:cmd_buf];
++        ctx->cmd_buf_last = cmd_buf;
++        [cmd_buf retain];
++        return v;
++    }
++}
++
++void ggml_metal_gate_open(ggml_metal_t ctx, uint64_t value) {
++    @autoreleasepool {
++        if (ctx->gate_ev != nil) {
++            ctx->gate_ev.signaledValue = value;
++        }
++    }
++}
++
+ ggml_metal_event_t ggml_metal_get_ev_cpy(ggml_metal_t ctx) {
+     return ctx->ev_cpy;
+ }
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
+index 512fae7b9..f58cc7b28 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.m
++++ b/ggml/src/ggml-metal/ggml-metal-device.m
+@@ -1536,6 +1536,14 @@ void ggml_metal_device_event_free(ggml_metal_device_t dev, ggml_metal_event_t ev
+ 
+ void ggml_metal_device_event_synchronize(ggml_metal_device_t dev, ggml_metal_event_t ev) {
+     id<MTLSharedEvent> event = ev->obj;
++    // (tr decode loop) GGML_METAL_EVENT_SPIN=1: poll instead of sleeping (no wake-up latency, one busy core while waiting)
++    static int spin = -1;
++    if (spin < 0) { const char * e = getenv("GGML_METAL_EVENT_SPIN"); spin = e ? atoi(e) : 0; }
++    if (spin) {
++        const uint64_t v = (uint64_t) atomic_load_explicit(&ev->value, memory_order_relaxed);
++        while ([event signaledValue] < v) { }
++        return;
++    }
+     const bool res = [event waitUntilSignaledValue:atomic_load_explicit(&ev->value, memory_order_relaxed) timeoutMS:60000];
+     if (!res) {
+         GGML_ABORT("%s: failed to wait for event\n", __func__);
+diff --git a/ggml/src/ggml-metal/ggml-metal.cpp b/ggml/src/ggml-metal/ggml-metal.cpp
+index 432d7ef2b..3141127b6 100644
+--- a/ggml/src/ggml-metal/ggml-metal.cpp
++++ b/ggml/src/ggml-metal/ggml-metal.cpp
+@@ -959,7 +959,17 @@ static void     ggml_backend_metal_moe_mark(ggml_backend_t backend, uint64_t * v
+ static void     ggml_backend_metal_moe_inbuf_host_wait  (uint64_t value, int spin) { ggml_metal_moe_inbuf_host_wait(value, spin); }
+ static void     ggml_backend_metal_moe_inbuf_host_signal(uint64_t value) { ggml_metal_moe_inbuf_host_signal(value); }
+ 
++// (tr decode loop) host-opened gate (see ggml-metal-context.h)
++static uint64_t ggml_backend_metal_gate_arm (ggml_backend_t backend) { return ggml_metal_gate_arm((ggml_metal_t) backend->context); }
++static void     ggml_backend_metal_gate_open(ggml_backend_t backend, uint64_t value) { ggml_metal_gate_open((ggml_metal_t) backend->context, value); }
++
+ static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const char * name) {
++    if (strcmp(name, "ggml_backend_metal_gate_arm") == 0) {
++        return (void *)ggml_backend_metal_gate_arm;
++    }
++    if (strcmp(name, "ggml_backend_metal_gate_open") == 0) {
++        return (void *)ggml_backend_metal_gate_open;
++    }
+     if (strcmp(name, "ggml_backend_metal_moe_mark") == 0) {
+         return (void *)ggml_backend_metal_moe_mark;
+     }
+-- 
+2.54.0 (Apple Git-157)
+

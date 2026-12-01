@@ -1,0 +1,745 @@
+From 72f6370137ef3e3a48521bde3d8b6b7ee568e9f3 Mon Sep 17 00:00:00 2001
+From: Wai Chung <351198037+ternii-ai@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 12:00:06 +0000
+Subject: [PATCH 33/44] ggml-metal: RMS_NORM with a computed input (HC post /
+ MoE tail prologue)
+
+GGML_METAL_NORM_PRO. The fused RMS_NORM * w kernel computes its input
+instead of loading it, stores that input (it is the residual stream the
+next layer adds to), and normalizes it with the stock reduction (same
+threads, same order, float4 dot):
+  - =1 (the default): the hyper-connection post (DSV4_HC_POST, with or
+    without comb) of the stream the threadgroup normalizes, on the
+    attention and FFN sides of every Qwen3.8-Flash-Next layer, and the
+    MoE tail of the previous patch as part of the prologue (35B: MoE
+    reduction + 2 ADDs + norm, 40 barriers and dispatches per decode
+    token; 180B: + HC post, 132); the MoE reduction then runs in one
+    threadgroup per row;
+  - =2: only the HC post prologue (the MoE tail stays its own kernel);
+  - =0: off.
+Measured (burst, 5 interleaved passes, M5 Max, on top of 0028-0032 and
+0034): 35B =1 x1.055 vs r9 where =2 gives x1.040; 180B equal (x1.080 both).
+Each stage replays the unfused kernel's expression with an opaque value
+between stages, and the fma-mode MoE reduction runs one column per
+thread through threadgroup memory as kernel_moe_reduce_f32 does, so the
+result is bit-identical (standalone graphs with 1 / 84 / 2048 tokens and
+the LP gate). The outputs may share no byte with any input: the
+threadgroups read inputs of all columns while others write (an in-place
+reuse of the HC input at the same address, which the generic overlap
+check accepts, broke a 4,180-token prefill on the 180B in testing). With
+=2 the raw-pattern alloc deps skip the MoE + norm patterns so the HC-only
+group keeps its inputs alive; deps are added only when the raw nodes are
+a real group (ggml_metal_fusion_norm_pro_info), not on an op-only match.
+---
+ ggml/src/ggml-metal/ggml-metal-common.cpp |  24 ++-
+ ggml/src/ggml-metal/ggml-metal-device.cpp |  26 +++
+ ggml/src/ggml-metal/ggml-metal-device.h   |   1 +
+ ggml/src/ggml-metal/ggml-metal-fusion.cpp | 183 +++++++++++++++++++++-
+ ggml/src/ggml-metal/ggml-metal-fusion.h   |  17 ++
+ ggml/src/ggml-metal/ggml-metal-impl.h     |  14 ++
+ ggml/src/ggml-metal/ggml-metal-ops.cpp    |  92 +++++++++++
+ ggml/src/ggml-metal/ggml-metal-ops.h      |   1 +
+ ggml/src/ggml-metal/kernels/norm.metal    | 160 +++++++++++++++++++
+ 9 files changed, 516 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-common.cpp b/ggml/src/ggml-metal/ggml-metal-common.cpp
+index e4c0ae890..a9bc8bb0a 100644
+--- a/ggml/src/ggml-metal/ggml-metal-common.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-common.cpp
+@@ -802,6 +802,7 @@ static void ggml_metal_graph_moe_pull(ggml_cgraph * gf) {
+             }
+             return false;
+         };
++        int gs = i; // group start
+         if (po > i) {
+             // push the reduction group down
+             if (writes_into(j + 1, c, { mul->src[0], mul->src[1] })) continue;
+@@ -809,6 +810,7 @@ static void ggml_metal_graph_moe_pull(ggml_cgraph * gf) {
+             nodes.erase(nodes.begin() + i, nodes.begin() + j + 1);
+             const int cpos = c - (int) grp.size();
+             nodes.insert(nodes.begin() + cpos, grp.begin(), grp.end());
++            gs = cpos;
+             i = cpos + (int) grp.size(); // the ADD; continue after it
+         } else {
+             // pull the ADD up behind the reduction
+@@ -817,6 +819,26 @@ static void ggml_metal_graph_moe_pull(ggml_cgraph * gf) {
+             nodes.insert(nodes.begin() + j + 1, cn);
+             i = j + 1;
+         }
++        // (GGML_METAL_NORM_PRO) an HC post consuming the tail: bring the tail right before it
++        if (ggml_metal_fusion_norm_pro_enabled()) {
++            int L = i;
++            if (L + 1 < n && nodes[L + 1]->op == GGML_OP_ADD && (nodes[L + 1]->src[0] == nodes[L] || nodes[L + 1]->src[1] == nodes[L])) L++;
++            if (mv_use_count(gf, nodes[L]) != 1) continue;
++            int cc = -1;
++            for (int q = L + 1; q < n && q < L + 256; ++q) {
++                const ggml_tensor * t = nodes[q];
++                if (t->src[0] == nodes[L] || t->src[1] == nodes[L] || t->src[2] == nodes[L] || t->src[3] == nodes[L]) { cc = q; break; }
++            }
++            if (cc < 0 || cc == L + 1 || nodes[cc]->op != GGML_OP_DSV4_HC_POST || nodes[cc]->src[0] != nodes[L]) continue;
++            std::vector<const ggml_tensor *> reads = { mul->src[0], mul->src[1] };
++            for (int q = gs; q <= L; ++q) for (int s2 = 0; s2 < GGML_MAX_SRC; ++s2) if (nodes[q]->src[s2]) reads.push_back(nodes[q]->src[s2]);
++            if (writes_into(L + 1, cc, reads)) continue;
++            std::vector<ggml_tensor *> grp(nodes.begin() + gs, nodes.begin() + L + 1);
++            nodes.erase(nodes.begin() + gs, nodes.begin() + L + 1);
++            const int cpos = cc - (int) grp.size();
++            nodes.insert(nodes.begin() + cpos, grp.begin(), grp.end());
++            i = cpos + (int) grp.size();
++        }
+     }
+     for (int i = 0; i < n; ++i) gf->nodes[i] = nodes[i];
+ }
+@@ -826,7 +848,7 @@ void ggml_graph_optimize_prepass(ggml_cgraph * gf) {
+     if (ggml_metal_fusion_mv_epi_enabled()) {
+         ggml_metal_graph_mv_pull(gf);
+     }
+-    if (ggml_metal_fusion_moe_tail_enabled()) {
++    if (ggml_metal_fusion_moe_tail_enabled() || ggml_metal_fusion_norm_pro_enabled()) {
+         ggml_metal_graph_moe_pull(gf);
+     }
+ }
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index 88f37f00c..392844c43 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -1877,6 +1877,32 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_tail(ggml_me
+     return res;
+ }
+ 
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm_pro(ggml_metal_library_t lib, bool moe, int32_t k, bool exact, int32_t nadd, int32_t hc) {
++    char base[256];
++    char name[256];
++
++    snprintf(base, 256, "kernel_rms_norm_pro_f32");
++    snprintf(name, 256, "%s_moe=%d_k=%d_exact=%d_nadd=%d_hc=%d", base, moe ? 1 : 0, k, exact ? 1 : 0, nadd, hc);
++
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        ggml_metal_cv_t cv = ggml_metal_cv_init();
++        ggml_metal_cv_set_bool (cv, moe,   FC_NORM_PRO + 0);
++        ggml_metal_cv_set_int32(cv, k,     FC_NORM_PRO + 1);
++        ggml_metal_cv_set_bool (cv, exact, FC_NORM_PRO + 2);
++        ggml_metal_cv_set_int32(cv, nadd,  FC_NORM_PRO + 3);
++        ggml_metal_cv_set_int32(cv, hc,    FC_NORM_PRO + 4);
++
++        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
++
++        ggml_metal_cv_free(cv);
++    }
++
++    res.smem = 32*sizeof(float);
++
++    return res;
++}
++
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_pad(
+         ggml_metal_library_t lib,
+         const struct ggml_tensor * op,
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index cb394c234..e04c2f267 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -163,6 +163,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_mer
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_topk_moe          (ggml_metal_library_t lib, int32_t n_expert, int32_t top_k, bool with_norm);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_reduce        (ggml_metal_library_t lib, int32_t n_expert_used);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_tail(ggml_metal_library_t lib, int32_t n_expert_used, bool exact, int32_t n_add);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm_pro(ggml_metal_library_t lib, bool moe, int32_t k, bool exact, int32_t nadd, int32_t hc);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bin               (ggml_metal_library_t lib, const struct ggml_tensor * op, int32_t n_fuse);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bin_one           (ggml_metal_library_t lib, enum ggml_op op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_l2_norm           (ggml_metal_library_t lib, const struct ggml_tensor * op);
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.cpp b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+index c498d0a45..2a9174380 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+@@ -1003,6 +1003,120 @@ static bool ggml_metal_fusion_check_moe_tail(
+ }
+ 
+ 
++// ---- norm with a computed input -------------------------
++
++int ggml_metal_fusion_norm_pro_mode(void) {
++    static int mode = -1;
++    if (mode < 0) { const char * e = getenv("GGML_METAL_NORM_PRO"); mode = e ? atoi(e) : 1; }
++    return mode;
++}
++
++bool ggml_metal_fusion_norm_pro_enabled(void) {
++    static int on = -1;
++    if (on < 0) { const char * e = getenv("GGML_METAL_NORM_PRO"); on = e ? atoi(e) != 0 : 1; }
++    return on;
++}
++
++static std::vector<ggml_op> ggml_metal_norm_pro_ops(int k, int t, bool hc) {
++    std::vector<ggml_op> v;
++    if (k > 0) v = ggml_metal_moe_tail_ops(k, t);
++    if (hc) v.push_back(GGML_OP_DSV4_HC_POST);
++    v.push_back(GGML_OP_RMS_NORM);
++    v.push_back(GGML_OP_MUL);
++    return v;
++}
++
++bool ggml_metal_fusion_norm_pro_info(const ggml_cgraph * gf, int node_idx, int n_raw, ggml_metal_norm_pro_info * info) {
++    *info = {};
++    if (node_idx < 0 || node_idx + n_raw > gf->n_nodes || n_raw < 3) return false;
++    const ggml_tensor * first = gf->nodes[node_idx];
++    int r = node_idx;           // next raw node
++    const ggml_tensor * prev = nullptr;
++    std::vector<int> raw_idxs;
++    std::vector<int> outputs;
++    if (first->op == GGML_OP_MUL) {
++        // MoE tail prefix: MUL, k VIEWs, k-1 + t ADDs; t from the op after the ADDs
++        int k = 0;
++        while (node_idx + 1 + k < gf->n_nodes && gf->nodes[node_idx + 1 + k]->op == GGML_OP_VIEW) k++;
++        int t = 0;
++        while (node_idx + 2*k + t < gf->n_nodes && gf->nodes[node_idx + 2*k + t]->op == GGML_OP_ADD && t < 3) t++;
++        if (k < 2 || t < 1 || t > 2) return false;
++        const ggml_tensor * e = nullptr; const ggml_tensor * w = nullptr; int kk = 0, tt = 0;
++        if (!ggml_metal_fusion_moe_tail_info(gf, node_idx, 2*k + t, &e, &w, info->add, &kk, &tt)) return false;
++        info->moe = true; info->k = kk; info->nadd = tt; info->exact = kk > 8; info->x = e; info->w = w;
++        r = node_idx + 2*k + t;
++        prev = gf->nodes[r - 1];
++    }
++    if (r < node_idx + n_raw && gf->nodes[r]->op == GGML_OP_DSV4_HC_POST) {
++        const ggml_tensor * hp = gf->nodes[r];
++        if (prev && hp->src[0] != prev) return false;
++        if (!prev && hp != first) return false;
++        const ggml_tensor * x = hp->src[0];
++        if (x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || x->ne[2] != 1 || x->ne[3] != 1) return false;
++        if (!info->moe) info->x = x;
++        info->hres = hp->src[1]; info->hpost = hp->src[2]; info->hcomb = hp->src[3];
++        info->hc = info->hcomb ? 1 : 2;
++        if (info->hres->type != GGML_TYPE_F32 || info->hres->ne[1] != 4 || info->hpost->type != GGML_TYPE_F32 ||
++            (info->hcomb && info->hcomb->type != GGML_TYPE_F32) || hp->type != GGML_TYPE_F32 || !ggml_is_contiguous(hp) ||
++            hp->ne[0] != x->ne[0] || hp->ne[1] != 4 || hp->ne[2] != x->ne[1]) return false;
++        prev = hp; r++;
++    }
++    if (!prev) return false;
++    if (r + 2 != node_idx + n_raw) return false;
++    const ggml_tensor * nm = gf->nodes[r];
++    const ggml_tensor * ml = gf->nodes[r + 1];
++    if (nm->op != GGML_OP_RMS_NORM || nm->src[0] != prev || ml->op != GGML_OP_MUL || ml->src[0] != nm) return false;
++    const ggml_tensor * nw = ml->src[1];
++    const int64_t ne00 = prev->ne[0];
++    const int64_t rows = info->hc ? 4 : 1;
++    if (ne00 % 4 != 0 || !ggml_is_contiguous(prev) || nm->type != GGML_TYPE_F32 || ml->type != GGML_TYPE_F32 || !ggml_is_contiguous(ml) ||
++        !ggml_are_same_shape(nm, prev) || !ggml_are_same_shape(ml, nm) || nw->type != GGML_TYPE_F32 || !ggml_is_contiguous(nw) ||
++        nw->ne[0] != ne00 || !(nw->ne[1] == 1 || nw->ne[1] == rows) || nw->ne[2] != 1 || nw->ne[3] != 1) return false;
++    if (info->hc == 0 && (prev->ne[1] < 1 || prev->ne[2] != 1 || prev->ne[3] != 1)) return false;
++    for (int i = 0; i < 2; ++i) if (info->add[i] && (!ggml_is_contiguous(info->add[i]))) return false;
++    // uses: everything internal except the stored pre-norm value (prev) and the final MUL
++    for (int i = node_idx; i < node_idx + n_raw; ++i) raw_idxs.push_back(i);
++    std::vector<ggml_op> ops; for (int i : raw_idxs) ops.push_back(gf->nodes[i]->op);
++    outputs.push_back(node_idx + n_raw - 1);
++    outputs.push_back(r - 1);
++    if (!ggml_can_fuse_subgraph_ext(gf, raw_idxs.data(), n_raw, ops.data(), outputs.data(), (int) outputs.size())) return false;
++    info->dstx = prev; info->norm = nm; info->nw = nw; info->dsty = ml;
++    return true;
++}
++
++static bool ggml_metal_fusion_check_norm_pro(
++        const ggml_metal_fusion       * fusion,
++        const ggml_tensor * const     * nodes,
++        const ggml_cgraph             * gf,
++        const int                     * node_idxs,
++              int                       idx,
++              ggml_metal_fusion_mode    mode) {
++    GGML_UNUSED(nodes);
++    if (!ggml_metal_fusion_norm_pro_enabled()) return false;
++    const int n_raw = (int) fusion->ops_all.size();
++    if (node_idxs[idx + (int) fusion->ops.size() - 1] != node_idxs[idx] + n_raw - 1) return false;
++    for (int i = 0; i < n_raw; ++i) if (gf->nodes[node_idxs[idx] + i]->op != fusion->ops_all[i]) return false;
++    ggml_metal_norm_pro_info info;
++    if (!ggml_metal_fusion_norm_pro_info(gf, node_idxs[idx], n_raw, &info)) return false;
++    // GGML_METAL_NORM_PRO=2: only the HC post prologue (the MoE reduction stays a multi-threadgroup kernel)
++    const int npro_mode = ggml_metal_fusion_norm_pro_mode();
++    if (npro_mode == 2 && info.moe) return false;
++    if (mode == GGML_METAL_FUSION_FULL) {
++        // the threadgroups (one per stream row) read the inputs of every column while others write the outputs: the outputs may
++        // share no byte with an input, not even as an in-place reuse at the same address (the overlap check of the fusion
++        // framework lets that one through)
++        const ggml_tensor * outs[2] = { info.dstx, info.dsty };
++        const ggml_tensor * ins[8]  = { info.x, info.w, info.add[0], info.add[1], info.hres, info.hpost, info.hcomb, info.nw };
++        for (const ggml_tensor * o : outs) for (const ggml_tensor * t : ins) {
++            if (t && o != t && ggml_metal_fusion_overlap(o, t)) return false;
++        }
++    }
++    if (mode == GGML_METAL_FUSION_FULL) {
++        if (!info.x->data || !info.dstx->data || !info.dsty->data) return false;
++    }
++    return true;
++}
++
+ // ---- patterns ------------------------------------------------------------
+ 
+ static const std::vector<ggml_op> ops_norm_mul         = { GGML_OP_NORM, GGML_OP_MUL };
+@@ -1041,6 +1155,35 @@ static const std::vector<ggml_op> ops_moe_tail_9_2 = ggml_metal_moe_tail_ops(9,
+ static const std::vector<ggml_op> ops_moe_tail_10_1 = ggml_metal_moe_tail_ops(10, 1);
+ static const std::vector<ggml_op> ops_moe_tail_10_2 = ggml_metal_moe_tail_ops(10, 2);
+ 
++static const std::vector<ggml_op> ops_norm_pro_2_1 = ggml_metal_norm_pro_ops(2, 1, false);
++static const std::vector<ggml_op> ops_norm_pro_2_2 = ggml_metal_norm_pro_ops(2, 2, false);
++static const std::vector<ggml_op> ops_norm_pro_2_1_hc = ggml_metal_norm_pro_ops(2, 1, true);
++static const std::vector<ggml_op> ops_norm_pro_3_1 = ggml_metal_norm_pro_ops(3, 1, false);
++static const std::vector<ggml_op> ops_norm_pro_3_2 = ggml_metal_norm_pro_ops(3, 2, false);
++static const std::vector<ggml_op> ops_norm_pro_3_1_hc = ggml_metal_norm_pro_ops(3, 1, true);
++static const std::vector<ggml_op> ops_norm_pro_4_1 = ggml_metal_norm_pro_ops(4, 1, false);
++static const std::vector<ggml_op> ops_norm_pro_4_2 = ggml_metal_norm_pro_ops(4, 2, false);
++static const std::vector<ggml_op> ops_norm_pro_4_1_hc = ggml_metal_norm_pro_ops(4, 1, true);
++static const std::vector<ggml_op> ops_norm_pro_5_1 = ggml_metal_norm_pro_ops(5, 1, false);
++static const std::vector<ggml_op> ops_norm_pro_5_2 = ggml_metal_norm_pro_ops(5, 2, false);
++static const std::vector<ggml_op> ops_norm_pro_5_1_hc = ggml_metal_norm_pro_ops(5, 1, true);
++static const std::vector<ggml_op> ops_norm_pro_6_1 = ggml_metal_norm_pro_ops(6, 1, false);
++static const std::vector<ggml_op> ops_norm_pro_6_2 = ggml_metal_norm_pro_ops(6, 2, false);
++static const std::vector<ggml_op> ops_norm_pro_6_1_hc = ggml_metal_norm_pro_ops(6, 1, true);
++static const std::vector<ggml_op> ops_norm_pro_7_1 = ggml_metal_norm_pro_ops(7, 1, false);
++static const std::vector<ggml_op> ops_norm_pro_7_2 = ggml_metal_norm_pro_ops(7, 2, false);
++static const std::vector<ggml_op> ops_norm_pro_7_1_hc = ggml_metal_norm_pro_ops(7, 1, true);
++static const std::vector<ggml_op> ops_norm_pro_8_1 = ggml_metal_norm_pro_ops(8, 1, false);
++static const std::vector<ggml_op> ops_norm_pro_8_2 = ggml_metal_norm_pro_ops(8, 2, false);
++static const std::vector<ggml_op> ops_norm_pro_8_1_hc = ggml_metal_norm_pro_ops(8, 1, true);
++static const std::vector<ggml_op> ops_norm_pro_9_1 = ggml_metal_norm_pro_ops(9, 1, false);
++static const std::vector<ggml_op> ops_norm_pro_9_2 = ggml_metal_norm_pro_ops(9, 2, false);
++static const std::vector<ggml_op> ops_norm_pro_9_1_hc = ggml_metal_norm_pro_ops(9, 1, true);
++static const std::vector<ggml_op> ops_norm_pro_10_1 = ggml_metal_norm_pro_ops(10, 1, false);
++static const std::vector<ggml_op> ops_norm_pro_10_2 = ggml_metal_norm_pro_ops(10, 2, false);
++static const std::vector<ggml_op> ops_norm_pro_10_1_hc = ggml_metal_norm_pro_ops(10, 1, true);
++static const std::vector<ggml_op> ops_norm_pro_hc = ggml_metal_norm_pro_ops(0, 0, true);
++
+ static const std::vector<ggml_op> ops_mv_add        = { GGML_OP_MUL_MAT, GGML_OP_ADD };
+ static const std::vector<ggml_op> ops_mv_mul        = { GGML_OP_MUL_MAT, GGML_OP_MUL };
+ static const std::vector<ggml_op> ops_mv_scale      = { GGML_OP_MUL_MAT, GGML_OP_SCALE };
+@@ -1109,6 +1252,34 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
+     { GGML_METAL_FUSION_MOE_REDUCE,     ops_moe_reduce_7,           {},     true,  ggml_metal_fusion_check_moe_reduce },
+     { GGML_METAL_FUSION_MOE_REDUCE,     ops_moe_reduce_8,           {},     true,  ggml_metal_fusion_check_moe_reduce },
+     { GGML_METAL_FUSION_SSM_CONV_SILU,  ops_ssm_conv_silu,          {},     false, ggml_metal_fusion_check_ssm_conv_silu },
++    { GGML_METAL_FUSION_NORM_PRO,       ops_norm_pro_2_1,         {2},    true,  ggml_metal_fusion_check_norm_pro },
++    { GGML_METAL_FUSION_NORM_PRO,       ops_norm_pro_2_2,         {3},    true,  ggml_metal_fusion_check_norm_pro },
++    { GGML_METAL_FUSION_NORM_PRO,       ops_norm_pro_2_1_hc,      {3},    true,  ggml_metal_fusion_check_norm_pro },
++    { GGML_METAL_FUSION_NORM_PRO,       ops_norm_pro_3_1,         {3},    true,  ggml_metal_fusion_check_norm_pro },
++    { GGML_METAL_FUSION_NORM_PRO,       ops_norm_pro_3_2,         {4},    true,  ggml_metal_fusion_check_norm_pro },
++    { GGML_METAL_FUSION_NORM_PRO,       ops_norm_pro_3_1_hc,      {4},    true,  ggml_metal_fusion_check_norm_pro },
++    { GGML_METAL_FUSION_NORM_PRO,       ops_norm_pro_4_1,         {4},    true,  ggml_metal_fusion_check_norm_pro },
++    { GGML_METAL_FUSION_NORM_PRO,       ops_norm_pro_4_2,         {5},    true,  ggml_metal_fusion_check_norm_pro },
++    { GGML_METAL_FUSION_NORM_PRO,       ops_norm_pro_4_1_hc,      {5},    true,  ggml_metal_fusion_check_norm_pro },
++    { GGML_METAL_FUSION_NORM_PRO,       ops_norm_pro_5_1,         {5},    true,  ggml_metal_fusion_check_norm_pro },
++    { GGML_METAL_FUSION_NORM_PRO,       ops_norm_pro_5_2,         {6},    true,  ggml_metal_fusion_check_norm_pro },
++    { GGML_METAL_FUSION_NORM_PRO,       ops_norm_pro_5_1_hc,      {6},    true,  ggml_metal_fusion_check_norm_pro },
++    { GGML_METAL_FUSION_NORM_PRO,       ops_norm_pro_6_1,         {6},    true,  ggml_metal_fusion_check_norm_pro },
++    { GGML_METAL_FUSION_NORM_PRO,       ops_norm_pro_6_2,         {7},    true,  ggml_metal_fusion_check_norm_pro },
++    { GGML_METAL_FUSION_NORM_PRO,       ops_norm_pro_6_1_hc,      {7},    true,  ggml_metal_fusion_check_norm_pro },
++    { GGML_METAL_FUSION_NORM_PRO,       ops_norm_pro_7_1,         {7},    true,  ggml_metal_fusion_check_norm_pro },
++    { GGML_METAL_FUSION_NORM_PRO,       ops_norm_pro_7_2,         {8},    true,  ggml_metal_fusion_check_norm_pro },
++    { GGML_METAL_FUSION_NORM_PRO,       ops_norm_pro_7_1_hc,      {8},    true,  ggml_metal_fusion_check_norm_pro },
++    { GGML_METAL_FUSION_NORM_PRO,       ops_norm_pro_8_1,         {8},    true,  ggml_metal_fusion_check_norm_pro },
++    { GGML_METAL_FUSION_NORM_PRO,       ops_norm_pro_8_2,         {9},    true,  ggml_metal_fusion_check_norm_pro },
++    { GGML_METAL_FUSION_NORM_PRO,       ops_norm_pro_8_1_hc,      {9},    true,  ggml_metal_fusion_check_norm_pro },
++    { GGML_METAL_FUSION_NORM_PRO,       ops_norm_pro_9_1,         {9},    true,  ggml_metal_fusion_check_norm_pro },
++    { GGML_METAL_FUSION_NORM_PRO,       ops_norm_pro_9_2,         {10},    true,  ggml_metal_fusion_check_norm_pro },
++    { GGML_METAL_FUSION_NORM_PRO,       ops_norm_pro_9_1_hc,      {10},    true,  ggml_metal_fusion_check_norm_pro },
++    { GGML_METAL_FUSION_NORM_PRO,       ops_norm_pro_10_1,         {10},    true,  ggml_metal_fusion_check_norm_pro },
++    { GGML_METAL_FUSION_NORM_PRO,       ops_norm_pro_10_2,         {11},    true,  ggml_metal_fusion_check_norm_pro },
++    { GGML_METAL_FUSION_NORM_PRO,       ops_norm_pro_10_1_hc,      {11},    true,  ggml_metal_fusion_check_norm_pro },
++    { GGML_METAL_FUSION_NORM_PRO,       ops_norm_pro_hc,            {0},    true,  ggml_metal_fusion_check_norm_pro },
+     { GGML_METAL_FUSION_MOE_TAIL,       ops_moe_tail_2_1,         {},     true,  ggml_metal_fusion_check_moe_tail },
+     { GGML_METAL_FUSION_MOE_TAIL,       ops_moe_tail_2_2,         {},     true,  ggml_metal_fusion_check_moe_tail },
+     { GGML_METAL_FUSION_MOE_TAIL,       ops_moe_tail_3_1,         {},     true,  ggml_metal_fusion_check_moe_tail },
+@@ -1230,6 +1401,10 @@ void ggml_metal_fusion_add_alloc_deps(
+             if (fusion.id == GGML_METAL_FUSION_MOE_TAIL && !ggml_metal_fusion_moe_tail_enabled()) {
+                 continue;
+             }
++            if (fusion.id == GGML_METAL_FUSION_NORM_PRO && (!ggml_metal_fusion_norm_pro_enabled() ||
++                        (ggml_metal_fusion_norm_pro_mode() == 2 && fusion.ops_all[0] == GGML_OP_MUL))) {
++                continue;
++            }
+             if (ggml_metal_fusion_match_raw_pattern(gf, i, fusion.ops_all)) {
+                 // an op-only match must also be the real data flow of the group
+                 if (fusion.id == GGML_METAL_FUSION_MOE_TAIL) {
+@@ -1239,6 +1414,12 @@ void ggml_metal_fusion_add_alloc_deps(
+                         continue;
+                     }
+                 }
++                if (fusion.id == GGML_METAL_FUSION_NORM_PRO) {
++                    ggml_metal_norm_pro_info info;
++                    if (!ggml_metal_fusion_norm_pro_info(gf, i, (int) fusion.ops_all.size(), &info)) {
++                        continue;
++                    }
++                }
+                 best = &fusion;
+                 best_raw = (int) fusion.ops_all.size();
+             }
+@@ -1605,7 +1786,7 @@ int ggml_metal_fusion_max(const ggml_cgraph * gf, int idx) {
+     }
+ 
+     // map the matched non-empty nodes back to the raw index span (views are included)
+-    if (ggml_metal_fusion_moe_tail_enabled()) {
++    if (ggml_metal_fusion_moe_tail_enabled() || ggml_metal_fusion_norm_pro_enabled()) {
+         // a 10-expert MoE tail spans up to 22 raw nodes (10 VIEWs)
+         return idxs[i_f - 1] - idx + 1;
+     }
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.h b/ggml/src/ggml-metal/ggml-metal-fusion.h
+index 7c866fd23..3fa449ad8 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.h
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.h
+@@ -44,6 +44,7 @@ typedef enum ggml_metal_fusion_id {
+     GGML_METAL_FUSION_SSM_CONV_SILU, // SSM_CONV + UNARY (silu)
+     GGML_METAL_FUSION_MUL_MAT_ADD,  // MUL_MAT + ADD (residual added in the few-row MMA store)
+     GGML_METAL_FUSION_MOE_TAIL,     // MoE weighted reduction + 1..2 following ADDs
++    GGML_METAL_FUSION_NORM_PRO,     // [MoE tail [+ HC post] | HC post] + RMS_NORM + MUL
+     GGML_METAL_FUSION_MV_EPI,       // one-token MUL_MAT + up to 3 of ADD | MUL | SCALE | SILU | SIGMOID (or the HC pre) in the mat-vec store
+ } ggml_metal_fusion_id;
+ 
+@@ -100,6 +101,22 @@ bool ggml_metal_fusion_moe_tail_enabled(void);
+ bool ggml_metal_fusion_moe_tail_info(const struct ggml_cgraph * gf, int node_idx, int n_raw,
+         const struct ggml_tensor ** experts, const struct ggml_tensor ** weights, const struct ggml_tensor ** adds, int * n_expert, int * n_add);
+ 
++// GGML_METAL_NORM_PRO
++typedef struct ggml_metal_norm_pro_info {
++    bool moe; int k; int nadd; bool exact; int hc; // hc: 0 none, 1 with comb, 2 without comb
++    const struct ggml_tensor * x;      // experts (moe) or the HC post input
++    const struct ggml_tensor * w;      // MoE weights
++    const struct ggml_tensor * add[2];
++    const struct ggml_tensor * hres; const struct ggml_tensor * hpost; const struct ggml_tensor * hcomb;
++    const struct ggml_tensor * dstx;   // stored pre-norm value (last ADD or HC post)
++    const struct ggml_tensor * norm;   // RMS_NORM node
++    const struct ggml_tensor * nw;     // norm weight
++    const struct ggml_tensor * dsty;   // final MUL
++} ggml_metal_norm_pro_info;
++bool ggml_metal_fusion_norm_pro_enabled(void);
++int  ggml_metal_fusion_norm_pro_mode(void); // 0 off, 1 HC post and MoE prologues, 2 HC post only
++bool ggml_metal_fusion_norm_pro_info(const struct ggml_cgraph * gf, int node_idx, int n_raw, ggml_metal_norm_pro_info * info);
++
+ // GGML_METAL_MV_EPI: element-wise epilogues in the one-token mat-vec store; decode the pattern for the encoder
+ bool ggml_metal_fusion_mv_epi_enabled(void);
+ int  ggml_metal_fusion_mv_epi_code(const struct ggml_tensor * node, const struct ggml_tensor * prev, const struct ggml_tensor ** operand);
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index 288d62414..0ae58e678 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -140,6 +140,7 @@
+ #define FC_FLASH_ATTN_EXT_TENSOR       2200
+ #define FC_LIGHTNING_INDEXER           2200
+ #define FC_MUL_MV_MMA                  2300
++#define FC_NORM_PRO                    2400
+ 
+ // op-specific constants
+ #define OP_FLASH_ATTN_EXT_NQPSG 8
+@@ -1319,6 +1320,19 @@ typedef struct {
+     uint32_t zero;  // always 0: keeps the per-expert products rounded on their own in the exact mode (no fma contraction)
+ } ggml_metal_kargs_moe_tail;
+ 
++// RMS_NORM(+MUL) whose input is computed in the kernel: MoE tail (+ HC post) or HC post (GGML_METAL_NORM_PRO)
++typedef struct {
++    int32_t  ne00;    // n_embd
++    int32_t  ne00_t;  // n_embd/4
++    float    eps;
++    uint32_t zero;    // always 0 (keeps the exact-mode products unfused)
++    int32_t  w_rows;  // rows of the norm weight (1 or the stream count)
++    int32_t  pad;
++    uint64_t nb_r0, nb_r1, nb_r2;   // HC residual
++    uint64_t nb_p0, nb_p1;          // HC post
++    uint64_t nb_c0, nb_c1, nb_c2;   // HC comb
++} ggml_metal_kargs_norm_pro;
++
+ typedef struct {
+     int32_t nrows;
+ } ggml_metal_kargs_fwht;
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 84588837b..18c5e7c35 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -1484,6 +1484,15 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
+ int ggml_metal_op_dsv4_hc(ggml_metal_op_t ctx, int idx) {
+     ggml_tensor * op = ctx->node(idx);
+ 
++    if (op->op == GGML_OP_DSV4_HC_POST && ctx->use_fusion() && ggml_metal_fusion_norm_pro_enabled()) {
++        int n = 1;
++        const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
++        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_NORM_PRO) {
++            ctx->count_fusions(fusion);
++            return ggml_metal_op_norm_pro(ctx, idx, n);
++        }
++    }
++
+     ggml_metal_encoder_t enc = ctx->enc;
+     auto pipeline = ggml_metal_library_get_pipeline_dsv4_hc(ctx->lib, op);
+ 
+@@ -4297,6 +4306,12 @@ int ggml_metal_op_bin(ggml_metal_op_t ctx, int idx) {
+             return ggml_metal_op_snake_fused(ctx, idx);
+         }
+ 
++        // MoE reduction + ADDs [+ HC post] + RMS_NORM + MUL
++        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_NORM_PRO) {
++            ctx->count_fusions(fusion);
++            return ggml_metal_op_norm_pro(ctx, idx, n_fuse);
++        }
++
+         // MoE reduction + following ADDs
+         if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_MOE_TAIL) {
+             ctx->count_fusions(fusion);
+@@ -5963,6 +5978,83 @@ int ggml_metal_op_topk_moe(ggml_metal_op_t ctx, int idx) {
+     return n_fuse;
+ }
+ 
++// GGML_METAL_NORM_PRO: non-empty nodes [MUL, k-1 ADDs, t ADDs, (HC_POST), RMS_NORM, MUL] or [HC_POST, RMS_NORM, MUL]
++int ggml_metal_op_norm_pro(ggml_metal_op_t ctx, int idx, int n_fuse) {
++    ggml_metal_library_t lib = ctx->lib;
++    ggml_metal_encoder_t enc = ctx->enc;
++
++    ggml_tensor * first = ctx->node(idx);
++    ggml_tensor * nm    = ctx->node(idx + n_fuse - 2);
++    ggml_tensor * ml    = ctx->node(idx + n_fuse - 1);
++    GGML_ASSERT(nm->op == GGML_OP_RMS_NORM && ml->op == GGML_OP_MUL);
++    ggml_tensor * hp    = n_fuse >= 3 && ctx->node(idx + n_fuse - 3)->op == GGML_OP_DSV4_HC_POST ? ctx->node(idx + n_fuse - 3) : nullptr;
++    const bool moe = first->op == GGML_OP_MUL;
++    const ggml_tensor * x = moe ? first->src[0] : hp->src[0];
++    const ggml_tensor * w = moe ? first->src[1] : x;
++    int k = 0, t = 0;
++    const ggml_tensor * adds[2] = { x, x };
++    if (moe) {
++        k = (int) x->ne[1];
++        t = n_fuse - k - 2 - (hp ? 1 : 0);
++        GGML_ASSERT(t >= 1 && t <= 2);
++        for (int j = 0; j < t; ++j) {
++            const ggml_tensor * prev = ctx->node(idx + k - 1 + j);
++            const ggml_tensor * add  = ctx->node(idx + k + j);
++            adds[j] = add->src[0] == prev ? add->src[1] : add->src[0];
++        }
++    }
++    const ggml_tensor * dstx = nm->src[0];
++    const ggml_tensor * hres  = hp ? hp->src[1] : x;
++    const ggml_tensor * hpost = hp ? hp->src[2] : x;
++    const ggml_tensor * hcomb = hp && hp->src[3] ? hp->src[3] : x;
++    const int hc = hp ? (hp->src[3] ? 1 : 2) : 0;
++    const ggml_tensor * nw = ml->src[1];
++
++    ggml_metal_kargs_norm_pro args = {
++        /*.ne00   =*/ (int32_t) dstx->ne[0],
++        /*.ne00_t =*/ (int32_t) dstx->ne[0]/4,
++        /*.eps    =*/ ggml_get_op_params_f32(nm, 0),
++        /*.zero   =*/ 0u,
++        /*.w_rows =*/ (int32_t) nw->ne[1],
++        /*.pad    =*/ 0,
++        /*.nb_r0  =*/ hp ? hres->nb[0] : 0, /*.nb_r1 =*/ hp ? hres->nb[1] : 0, /*.nb_r2 =*/ hp ? hres->nb[2] : 0,
++        /*.nb_p0  =*/ hp ? hpost->nb[0] : 0, /*.nb_p1 =*/ hp ? hpost->nb[1] : 0,
++        /*.nb_c0  =*/ hc == 1 ? hcomb->nb[0] : 0, /*.nb_c1 =*/ hc == 1 ? hcomb->nb[1] : 0, /*.nb_c2 =*/ hc == 1 ? hcomb->nb[2] : 0,
++    };
++
++    auto pipeline = ggml_metal_library_get_pipeline_norm_pro(lib, moe, k, k > 8, t, hc);
++
++    // the threads of the stock norm kernel (ggml_metal_op_norm): one float4 per thread up to the pipeline limit
++    int nth = 32;
++    while (nth < args.ne00_t && nth < ggml_metal_pipeline_max_theads_per_threadgroup(pipeline)) {
++        nth *= 2;
++    }
++    nth = std::min(nth, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
++    nth = std::min(nth, (args.ne00_t + 31)/32*32);
++
++    const int rows   = hc ? 4 : 1;
++    const int tokens = (int) (hc ? dstx->ne[2] : dstx->ne[1]);
++
++    ggml_metal_encoder_set_pipeline(enc, pipeline);
++    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(x),       1);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(w),       2);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(adds[0]), 3);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(adds[1]), 4);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(hres),    5);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(hpost),   6);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(hcomb),   7);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(nw),      8);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(dstx),    9);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(ml),     10);
++    ggml_metal_encoder_set_threadgroup_memory_size(enc, 32*sizeof(float), 0);
++    ggml_metal_encoder_set_threadgroup_memory_size(enc, (moe && k <= 8 ? args.ne00 : 4)*sizeof(float), 1);
++
++    ggml_metal_encoder_dispatch_threadgroups(enc, rows, tokens, 1, nth, 1, 1);
++
++    return n_fuse;
++}
++
+ // GGML_METAL_MOE_TAIL: nodes [MUL, k-1 ADDs, t ADDs] (non-empty) -> kernel_moe_tail_f32
+ int ggml_metal_op_moe_tail(ggml_metal_op_t ctx, int idx, int n_fuse) {
+     ggml_metal_library_t lib = ctx->lib;
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.h b/ggml/src/ggml-metal/ggml-metal-ops.h
+index c4c2eba26..9c22df0df 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.h
++++ b/ggml/src/ggml-metal/ggml-metal-ops.h
+@@ -116,6 +116,7 @@ int ggml_metal_op_top_k             (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_topk_moe          (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_moe_reduce        (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_moe_tail        (ggml_metal_op_t ctx, int idx, int n_fuse);
++int ggml_metal_op_norm_pro        (ggml_metal_op_t ctx, int idx, int n_fuse);
+ int ggml_metal_op_tri               (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_opt_step_adamw    (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_opt_step_sgd      (ggml_metal_op_t ctx, int idx);
+diff --git a/ggml/src/ggml-metal/kernels/norm.metal b/ggml/src/ggml-metal/kernels/norm.metal
+index 5f4dfddf1..791e2174f 100644
+--- a/ggml/src/ggml-metal/kernels/norm.metal
++++ b/ggml/src/ggml-metal/kernels/norm.metal
+@@ -389,3 +389,163 @@ kernel void kernel_group_norm_f32(
+         dst[j] *= scale;
+     }
+ }
++
++// GGML_METAL_NORM_PRO: kernel_rms_norm_fuse_impl<float4, 2> (same threads, same reduction) whose input x is computed
++// in the kernel instead of loaded: the MoE weighted reduction (fma mode = kernel_moe_reduce_f32, exact mode = rounded products
++// summed left to right as the MUL + ADD-chain kernels) plus up to two ADDs (kernel_bin_fuse), then optionally the HC post of this
++// row's stream (kernel_dsv4_hc_post[_nocomb]_f32), or only the HC post of a loaded x. The computed x is also stored (dstx).
++constant bool  FC_norm_pro_moe   [[function_constant(FC_NORM_PRO + 0)]];
++constant int   FC_norm_pro_k     [[function_constant(FC_NORM_PRO + 1)]];
++constant bool  FC_norm_pro_exact [[function_constant(FC_NORM_PRO + 2)]];
++constant int   FC_norm_pro_nadd  [[function_constant(FC_NORM_PRO + 3)]];
++constant int   FC_norm_pro_hc    [[function_constant(FC_NORM_PRO + 4)]]; // 0 none, 1 HC post with comb, 2 HC post without comb
++
++kernel void kernel_rms_norm_pro_f32(
++        constant ggml_metal_kargs_norm_pro & args,
++        device const char * src_x,     // experts [ne00, k, T] (moe) or x [ne00, T]
++        device const char * src_w,     // MoE weights [1, k, T]
++        device const char * src_a0,
++        device const char * src_a1,
++        device const char * src_hr,    // HC residual
++        device const char * src_hp,    // HC post
++        device const char * src_hc,    // HC comb
++        device const char * src_nw,    // norm weight [ne00, w_rows]
++        device       char * dstx,      // computed x [ne00, rows, T]
++        device       char * dsty,      // norm(x)*w
++        threadgroup float * shmem_f32 [[threadgroup(0)]],
++        threadgroup float * shm_moe   [[threadgroup(1)]], // ne00 floats (fma-mode MoE)
++        uint3   tgpig[[threadgroup_position_in_grid]],
++        ushort3 tpitg[[thread_position_in_threadgroup]],
++        ushort  sgitg[[simdgroup_index_in_threadgroup]],
++        ushort  tiisg[[thread_index_in_simdgroup]],
++        ushort3   ntg[[threads_per_threadgroup]]) {
++    if (sgitg == 0) {
++        shmem_f32[tiisg] = 0.0f;
++    }
++
++    const int row   = tgpig.x;          // stream (0 without HC)
++    const int it    = tgpig.y;          // token
++    const int nrows = FC_norm_pro_hc ? 4 : 1;
++    const int ne00  = args.ne00;
++
++    device float4 * x4o = (device float4 *) (dstx + ((uint64_t) it*nrows + row)*ne00*sizeof(float));
++    device float4 * y4o = (device float4 *) (dsty + ((uint64_t) it*nrows + row)*ne00*sizeof(float));
++
++    float sumf = 0.0f;
++
++    // stage 0 (fma-mode MoE): the columns one per thread and round, exactly kernel_moe_reduce_f32, into threadgroup memory
++    if (FC_norm_pro_moe && !FC_norm_pro_exact) {
++        const int k = FC_norm_pro_k;
++        device const float * ex = (device const float *) src_x;
++        device const float * wt = (device const float *) src_w;
++        for (int c0 = 0; c0 < ne00; c0 += ntg.x) {
++            const int col = c0 + tpitg.x;
++            if (col < ne00) {
++                const int64_t base = (int64_t) it*k*ne00 + col;
++                float sum = 0.0f;
++                FOR_UNROLL (int e = 0; e < k; ++e) {
++                    sum += ex[base + e*ne00] * wt[it*k + e];
++                }
++                shm_moe[col] = sum;
++            }
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++        }
++    }
++
++    // parallel sum
++    const uint z = args.zero;
++    for (int i00 = tpitg.x; i00 < args.ne00_t; i00 += ntg.x) {
++        // stage 1: the MoE reduction (or the loaded input), replayed as the unfused kernels do (see kernel_moe_tail_f32)
++        float4 x4v;
++        if (FC_norm_pro_moe) {
++            const int k = FC_norm_pro_k;
++            device const float * ex = (device const float *) src_x;
++            device const float * wt = (device const float *) src_w;
++            const int64_t base = (int64_t) it*k*ne00 + 4*i00;
++            if (!FC_norm_pro_exact) {
++                x4v = ((threadgroup float4 *) shm_moe)[i00]; // stage 0 below: kernel_moe_reduce_f32, one column per thread
++            } else {
++                float4 vv[16];
++                FOR_UNROLL (int e = 0; e < k; ++e) {
++                    float p4[4];
++                    FOR_UNROLL (short q = 0; q < 4; ++q) {
++                        p4[q] = as_type<float>(as_type<uint>(ex[base + q + e*ne00] * wt[it*k + e]) ^ z);
++                    }
++                    vv[e] = float4(p4[0], p4[1], p4[2], p4[3]);
++                }
++                x4v = vv[0];
++                int e = 1;
++                while (e < k) {
++                    const int f = min(7, k - e);
++                    if (f == 1) {
++                        x4v = as_type<float4>(as_type<uint4>(x4v + vv[e]) ^ uint4(z));
++                    } else {
++                        float4 r = x4v;
++                        for (int j = 0; j < f; ++j) {
++                            r += vv[e + j];
++                        }
++                        x4v = as_type<float4>(as_type<uint4>(r) ^ uint4(z));
++                    }
++                    e += f;
++                }
++            }
++            device const float4 * a0 = (device const float4 *) ((device const float *) src_a0 + (int64_t) it*ne00) + i00;
++            device const float4 * a1 = (device const float4 *) ((device const float *) src_a1 + (int64_t) it*ne00) + i00;
++            if (FC_norm_pro_nadd == 1) {
++                x4v = as_type<float4>(as_type<uint4>(x4v + a0[0]) ^ uint4(z));
++            } else if (FC_norm_pro_nadd == 2) {
++                float4 r = x4v;
++                r += a0[0];
++                r += a1[0];
++                x4v = as_type<float4>(as_type<uint4>(r) ^ uint4(z));
++            }
++        } else {
++            x4v = ((device const float4 *) ((device const float *) src_x + (int64_t) it*ne00))[i00];
++        }
++        // stage 2: the HC post of this row's stream, per column (kernel_dsv4_hc_post[_nocomb]_f32)
++        float v[4] = { x4v[0], x4v[1], x4v[2], x4v[3] };
++        if (FC_norm_pro_hc != 0) {
++            FOR_UNROLL (short q = 0; q < 4; ++q) {
++                const int c = 4*i00 + q;
++                const float x  = v[q];
++                const float pv = *(device const float *) (src_hp + row*args.nb_p0 + it*args.nb_p1);
++                float r;
++                if (FC_norm_pro_hc == 1) {
++                    r = x*pv;
++                    FOR_UNROLL (short isrc = 0; isrc < 4; ++isrc) {
++                        const float rv = *(device const float *) (src_hr + c*args.nb_r0 + isrc*args.nb_r1 + it*args.nb_r2);
++                        const float cv = *(device const float *) (src_hc + row*args.nb_c0 + isrc*args.nb_c1 + it*args.nb_c2);
++                        r = fma(rv, cv, r);
++                    }
++                } else {
++                    const float rv = *(device const float *) (src_hr + c*args.nb_r0 + row*args.nb_r1 + it*args.nb_r2);
++                    r = x*pv + rv;
++                }
++                v[q] = as_type<float>(as_type<uint>(r) ^ z);
++            }
++        }
++        const float4 x4 = float4(v[0], v[1], v[2], v[3]);
++        x4o[i00] = x4;
++        sumf += dot(x4, x4);
++    }
++    sumf = simd_sum(sumf);
++
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    if (tiisg == 0) {
++        shmem_f32[sgitg] = sumf;
++    }
++
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    sumf = shmem_f32[tiisg];
++    sumf = simd_sum(sumf);
++
++    const float mean  = sumf/args.ne00;
++    const float scale = 1.0f/sqrt(mean + args.eps);
++
++    device const float4 * f0 = (device const float4 *) (src_nw + (uint64_t) (row % args.w_rows)*ne00*sizeof(float));
++    for (int i00 = tpitg.x; i00 < args.ne00_t; i00 += ntg.x) {
++        y4o[i00] = (x4o[i00]*scale)*f0[i00];
++    }
++}
+-- 
+2.54.0 (Apple Git-157)
+

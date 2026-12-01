@@ -1,0 +1,304 @@
+From 88a0032bc62015ac15ddf12404ceeba8a835e19b Mon Sep 17 00:00:00 2001
+From: Wai Chung <351198037+ternii-ai@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 06:42:52 +0000
+Subject: [PATCH 43/44] server: one-step-ahead decode loop for greedy requests;
+ MTP catch-up queued before the target sync (LLAMA_DECLOOP)
+
+Greedy (temperature <= 0 or top_k 1) requests on a one-slot server, without drafting or with n-gram drafting only, queue the
+next step on the GPU argmax, then sample the previous step with the request's own sampler; a stop (EOS, stop string), a
+wrong prediction or a token the n-gram drafter would draft after discards the queued step, so the output and the memory
+left for the next request are exactly those of the regular path. With a draft model (MTP) the drafter's catch-up is
+queued before waiting for the target batch. Everything else uses the regular path. Off unless LLAMA_DECLOOP is set.
+---
+ tools/server/server-context.cpp | 189 +++++++++++++++++++++++++++++---
+ 1 file changed, 176 insertions(+), 13 deletions(-)
+
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index a18b7542c..391927135 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -280,6 +280,12 @@ struct server_slot {
+     int32_t n_keep  = 0;
+     int32_t i_batch = -1;
+ 
++    // (tr decode loop) LLAMA_DECLOOP: this request runs the one-step-ahead greedy loop (llama_decloop_*)
++    bool dl_use      = false;
++    bool dl_inflight = false; // the step that decodes `sampled` is already queued on the GPU (kept)
++    bool dl_ready    = false; // pre_decode accounted for the in-flight token: sample it this iteration
++    int64_t dl_n_discard = 0;
++
+     // effective generation limit for the current task, -1 means unlimited
+     int32_t n_predict_max = -1;
+ 
+@@ -541,6 +547,21 @@ struct server_slot {
+ 
+     // add sampled token of this slot to the batch, optionally add the speculative draft tokens if any
+     void handle_last_sampled_token(server_batch & batch) {
++        // (tr decode loop) a draft after all (the probe in sample_and_process said none): undo the queued step, regular path
++        if (dl_inflight && !spec_draft.empty()) {
++            SLT_WRN(*this, "%s", "decode loop: unexpected draft after a kept step - undoing the queued step\n");
++            llama_decloop_cancel(ctx_tgt);
++            dl_inflight = false;
++        }
++
++        // (tr decode loop) the token's decode step is already queued: account for it in the prompt cache, add nothing
++        if (dl_inflight) {
++            i_batch  = -1;
++            dl_ready = true;
++            prompt.tokens.push_back(sampled);
++            return;
++        }
++
+         bool add_ok = true;
+         if (spec_draft.empty()) {
+             // no speculative decoding
+@@ -584,6 +605,13 @@ struct server_slot {
+     }
+ 
+     void release() {
++        // (tr decode loop) a queued step that no sampling will read (abort, error): undo it
++        if (dl_inflight || (dl_use && ctx_tgt && llama_decloop_n_pending(ctx_tgt) > 0)) {
++            llama_decloop_cancel(ctx_tgt);
++            dl_inflight = false;
++            dl_ready    = false;
++        }
++
+         if (is_processing()) {
+             GGML_ASSERT(task);
+ 
+@@ -1957,6 +1985,31 @@ private:
+             slot.smpl.reset();
+         }
+ 
++        // (tr decode loop) LLAMA_DECLOOP=1: greedy completions without drafting run the one-step-ahead loop (exact: the GPU argmax
++        // only predicts the next input, this request's own sampler decides every token; a wrong prediction or the end of the
++        // generation discards the queued step). Anything else uses the regular path.
++        {
++            static int dl_srv = -1;
++            if (dl_srv < 0) {
++                const char * e = getenv("LLAMA_DECLOOP");
++                dl_srv = (e && atoi(e) != 0 && params_base.n_parallel == 1 && llama_decloop_available(ctx_tgt)) ? 1 : 0;
++                if (e && atoi(e) != 0) {
++                    SRV_INF("decode loop (LLAMA_DECLOOP): %s\n", dl_srv ? "on for greedy requests without drafting or with n-gram drafting only" : "not available");
++                }
++            }
++            const auto & sp = task.params.sampling;
++            // drafting: only drafters without a draft model and without recurrent rollback snapshots (n-gram types); a
++            // queued step is then kept only when the drafter would not draft after its token (see sample_and_process)
++            const bool spec_ok = !slot.can_speculate() || (ctx_dft == nullptr && params_base.speculative.need_n_rs_seq() == 0);
++            slot.dl_use = dl_srv == 1 && task.need_sampling() && spec_ok && slot.inp_embd.empty() &&
++                !task.params.sampling.backend_sampling && (sp.temp <= 0.0f || sp.top_k == 1);
++            slot.dl_inflight = false;
++            slot.dl_ready    = false;
++            if (dl_srv == 1) {
++                llama_decloop_set(ctx_tgt, slot.dl_use);
++            }
++        }
++
+         // the per-request limit takes priority over the global one
+         slot.n_predict_max = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
+ 
+@@ -3365,6 +3418,20 @@ private:
+                 break; // stop any further processing
+             }
+         }
++
++        // (tr decode loop) slots whose token is already being decoded on the GPU (nothing in the batch): queue the next step,
++        // then read the older one
++        try {
++            iterate(slots, [&](server_slot & slot) {
++                if (slot.state == SLOT_STATE_GENERATING && slot.dl_ready) {
++                    slot.dl_ready = false;
++                    sample_and_process(slot, -1);
++                }
++            });
++        } catch (const std::exception & e) {
++            SRV_ERR("decode loop step failed: %s\n", e.what());
++            abort_all_slots("decode loop step failed: " + std::string(e.what()));
++        }
+     }
+ 
+     void pre_decode() {
+@@ -3521,6 +3588,7 @@ private:
+             auto & draft = slot.spec_draft;
+             auto & ckpt  = slot.spec_ckpt;
+ 
++
+             slot.stats.n_draft_tokens += draft.size();
+ 
+             // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
+@@ -4281,8 +4349,20 @@ private:
+         // yield to the queue, so we can still handle metrics tasks while decoding
+         // note: the sync is done here too, so that the wait is also covered by the yield
+         int ret = 0;
++        // (tr decode loop) LLAMA_DECLOOP: the drafter's work that follows this batch (the MTP catch-up) is queued before waiting
++        // for it; its state rows are then taken on the GPU, and the host copies it deferred are made before the next decode
++        static const bool dl_spec_early = getenv("LLAMA_DECLOOP") != nullptr && atoi(getenv("LLAMA_DECLOOP")) != 0;
++        bool spec_done = false;
++        bool spec_ok   = true;
++        if (spec) {
++            common_speculative_flush(spec.get());
++        }
+         queue_tasks.yield_to_queue([&]() {
+             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
++            if (ret == 0 && spec && dl_spec_early) {
++                spec_ok   = common_speculative_process(spec.get(), batch.view);
++                spec_done = true;
++            }
+             if (ret == 0 && has_output) {
+                 llama_synchronize(ctx_tgt);
+             }
+@@ -4345,10 +4425,12 @@ private:
+         //       for now, always re-evaluate for simplicity
+         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
+         if (spec) {
+-            bool ok = true;
+-            queue_tasks.yield_to_queue([&]() {
+-                ok = common_speculative_process(spec.get(), batch.view);
+-            });
++            bool ok = spec_ok;
++            if (!spec_done) {
++                queue_tasks.yield_to_queue([&]() {
++                    ok = common_speculative_process(spec.get(), batch.view);
++                });
++            }
+ 
+             if (!ok) {
+                 SRV_ERR("%s", "failed to process speculative batch\n");
+@@ -4402,11 +4484,6 @@ private:
+             }
+         });
+ 
+-        auto accept_special_token = [&](server_slot & slot, llama_token token) {
+-            return params_base.special ||
+-                slot.task->params.sampling.preserved_tokens.find(token) != slot.task->params.sampling.preserved_tokens.end();
+-        };
+-
+         iterate(slots, [&](server_slot & slot) {
+             // optionally send prompt processing progress
+             if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_DONE_PROMPT) {
+@@ -4462,14 +4539,37 @@ private:
+             // shifted according to the current sub-batch
+             const int tok_idx = slot.i_batch - off;
+ 
++            slot.i_batch = -1;
++
++            sample_and_process(slot, tok_idx);
++        });
++
++        // speculative decoding - main model sample and accept
++        post_decode_spec();
++    }
++
++    // sample the next token of a generating slot from output tok_idx of the last decode and process it
++    void sample_and_process(server_slot & slot, int tok_idx) {
++            // (tr decode loop) queue the next step on the GPU argmax of the step about to be read, then wait for that step only
++            bool        dl_sub = false;
++            llama_token dl_gpu = LLAMA_TOKEN_NULL;
++            if (slot.dl_use) {
++                const int32_t n_rem = slot.n_remaining();
++                dl_sub = (n_rem < 0 || n_rem > 1) && slot.prompt.n_tokens() + 3 < slot.n_ctx;
++                if (dl_sub && llama_decloop_submit(slot.ctx_tgt, slot.prompt.tokens.pos_next(), slot.id) != 0) {
++                    dl_sub = false;
++                }
++                dl_gpu = llama_decloop_wait(slot.ctx_tgt);
++                // gated mode: the queued step gets its input token now (before any sampling work)
++                llama_decloop_go(slot.ctx_tgt, dl_gpu);
++            }
++
+             llama_token id;
+             {
+                 scoped_timer timer(t_sampl, n_sampl);
+                 id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
+             }
+ 
+-            slot.i_batch = -1;
+-
+             common_sampler_accept(slot.smpl.get(), id, true);
+ 
+             // here we have synchronized the llama_context (due to the sampling above), so we can do time measurement
+@@ -4494,7 +4594,32 @@ private:
+                 populate_token_probs(slot, result, slot.task->params.post_sampling_probs, params_base.special, tok_idx);
+             }
+ 
+-            if (!process_token(result, slot)) {
++            const bool cont = process_token(result, slot);
++
++            {
++                static const bool dl_dbg = getenv("LLAMA_DECLOOP_DEBUG") != nullptr;
++                if (dl_dbg && slot.dl_use) {
++                    SLT_INF(slot, "decloop: tok_idx %d sub %d gpu %d cpu %d cont %d n_tokens %d pos_next %d n_gen %d\n", tok_idx, (int) dl_sub,
++                            dl_gpu, id, (int) cont, slot.prompt.n_tokens(), slot.prompt.tokens.pos_next(), (int) slot.stats.n_gen);
++                }
++            }
++
++            // (tr decode loop) keep the queued step only if its input (the GPU argmax) is the sampled token, generation goes on and
++            // (n-gram drafting) the drafter would not draft after this token - then the regular path decodes it with the draft
++            if (dl_sub) {
++                if (cont && id == dl_gpu && !dl_would_draft(slot, id)) {
++                    llama_decloop_keep(slot.ctx_tgt, id);
++                    slot.dl_inflight = true;
++                } else {
++                    llama_decloop_discard(slot.ctx_tgt);
++                    slot.dl_inflight = false;
++                    slot.dl_n_discard++;
++                }
++            } else {
++                slot.dl_inflight = false;
++            }
++
++            if (!cont) {
+                 // release slot because of stop condition
+                 slot.print_timings();
+                 send_final_response(slot);
+@@ -4504,8 +4629,46 @@ private:
+             }
+ 
+             slot.print_timings_tg();
+-        });
++    }
++
++    // (tr decode loop) the draft decision the next pre_decode() will make for this slot after token id (same inputs: the prompt
++    // without id, id as the last token, the same n_draft_max). For the n-gram drafters it is a lookup; repeating it later gives
++    // the same draft (the n-gram table is only extended once per 32 new tokens and is reset only on acceptance).
++    bool dl_would_draft(server_slot & slot, llama_token id) {
++        if (!slot.can_speculate()) {
++            return false;
++        }
++        const int n_draft_max = slot.get_n_draft_max();
++        if (n_draft_max <= 0) {
++            return false;
++        }
++        llama_tokens prompt = slot.prompt.tokens.get_text_tokens();
++        llama_tokens result;
++        auto & dp = common_speculative_get_draft_params(spec.get(), slot.id);
++        dp = {
++            /* .drafting = */ true,
++            /* .n_max    = */ n_draft_max,
++            /* .pos0     = */ slot.prompt.tokens.pos_next(),
++            /* .id_last  = */ id,
++            /* .prompt   = */ &prompt,
++            /* .result   = */ &result,
++            /* .result_q = */ nullptr,
++            /* .temp     = */ slot.task->params.sampling.temp,
++            /* .seed     = */ slot.task->params.sampling.seed,
++        };
++        common_speculative_draft(spec.get());
++        dp.drafting = false;
++        dp.prompt = nullptr;
++        dp.result = nullptr;
++        return !result.empty();
++    }
++
++    bool accept_special_token(const server_slot & slot, llama_token token) const {
++        return params_base.special ||
++            slot.task->params.sampling.preserved_tokens.find(token) != slot.task->params.sampling.preserved_tokens.end();
++    }
+ 
++    void post_decode_spec() {
+         // speculative decoding - main model sample and accept
+         iterate(slots, [&](server_slot & slot) {
+             if (slot.state != SLOT_STATE_GENERATING || !slot.can_speculate() ||
+-- 
+2.54.0 (Apple Git-157)
+

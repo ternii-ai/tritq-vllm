@@ -9,7 +9,8 @@
 # Options (environment variables): TR_DIR (install folder), TR_PORT (default 8080), TR_CACHE_MIB (expert cache below 24 GB, default 8400),
 # TR_CTX (context window, default 4096), TR_THINK=1 (let the model think before answering; slower), TR_NO_START=1 (download only),
 # TR_NGRAM=0 (turn off n-gram drafting, which is on by default: it speeds up answers that repeat text from the prompt, such as code edits),
-# TR_MTP=0 (turn off MTP drafting and skip its 1-1.3 GB download; on by default: a small multi-token-prediction head drafts the next tokens).
+# TR_MTP=0 (turn off MTP drafting and skip its 1-1.3 GB download; on by default: a small multi-token-prediction head drafts the next tokens),
+# TR_FAST=0 (24 GB and up: turn off the decode loop, on by default there; same answers either way, it only changes the timing).
 set -euo pipefail
 { # the whole script is one block, so a cut-off download of this file runs nothing
 
@@ -17,9 +18,9 @@ DIR=${TR_DIR:-$HOME/qwen36-35b-tr}
 PORT=${TR_PORT:-8080}
 CACHE=${TR_CACHE_MIB:-8400}
 CTX=${TR_CTX:-4096}
-REL=llama.cpp-tr-b11721-r7
+REL=llama.cpp-tr-b11721-r10
 BIN_URL=https://github.com/ternii-ai/tritq-vllm/releases/download/$REL/llama.cpp-tr-macos-arm64.tar.gz
-BIN_SHA=1e4539c60644f0fb75870945280505886768663303994a6ad3ed642567d4c582
+BIN_SHA=40d1e4a451daa06d670e54977c5c80691df0bffcaf0b357c41c64316e3d03c2c
 HF=https://huggingface.co/Ternii/Qwen3.6-35B-A3B-TR2.25-G-GGUF/resolve/main
 MODEL=Qwen3.6-35B-A3B-TR2.25-G
 # name  size  sha256
@@ -105,7 +106,11 @@ if [ "$RAM_GB" -lt 24 ]; then
   MOE=(LLAMA_MOE_SSD=1 LLAMA_MOE_CACHE_MIB="$CACHE" LLAMA_MOE_CACHE_MAX_BATCH=512 LLAMA_MOE_ASYNC=1 GGML_SCHED_COPY_CB_FIRST=1)
   say "Starting the model with the experts on the SSD ($RAM_GB GB Mac). Close other large apps first: it uses about ${MEM_GB:-12} GB."
 else
-  MOE=(); say "Starting the model fully in memory ($RAM_GB GB Mac)."
+  # decode loop (24 GB and up): the next GPU step (with MTP drafting: the draft head's catch-up) is queued before the CPU has read
+  # the current one; same answers, timing only (measured on an M5 Max: about 1.04x with the drafting above, 1.15x without drafting).
+  # Not with the SSD cache (below 24 GB), where it is not available.
+  MOE=(); [ "${TR_FAST:-1}" != 0 ] && MOE=(LLAMA_DECLOOP=1 GGML_METAL_DECLOOP=1)
+  say "Starting the model fully in memory ($RAM_GB GB Mac)."
 fi
 say "The first answer takes a little longer while macOS reads the model from the SSD. Press Ctrl-C here to stop."
 cd "$DIR/llama.cpp-tr-macos-arm64"

@@ -1,0 +1,64 @@
+From 6c102bfdf2905c403e1e34d0eba8737aa3f99357 Mon Sep 17 00:00:00 2001
+From: Wai Chung <351198037+ternii-ai@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 12:00:01 +0000
+Subject: [PATCH 28/44] ggml-metal: check every node of a fused group for
+ concurrency; touching ranges do not overlap
+
+Two changes to the encoder's barrier decision, both exact (they only
+decide where memory barriers go; no kernel and no value changes):
+
+1. A fused group was checked for concurrency with the current
+   concurrency set through its first and its last node only. A fused
+   kernel also reads the external inputs of its middle nodes (for
+   example the residual of the second ADD of a MoE output chain), so a
+   middle input produced in the same concurrency set could be read
+   before it is written. Every node of the group is now checked.
+   This adds a barrier only where one is needed and changes nothing for
+   the existing fusions on the TR models.
+
+2. GGML_METAL_RANGE_STRICT (on by default, =0 restores the old test):
+   memory ranges are half-open [p0, p1), but the overlap test treated
+   two ranges that only touch (p1 == p0) as overlapping, which costs a
+   barrier between nodes whose buffers are merely adjacent. Alone it
+   changes little; with the fusions of the next patches it removes
+   about 40 (35B) to 110 (180B) barriers per decode token.
+---
+ ggml/src/ggml-metal/ggml-metal-common.cpp | 5 ++++-
+ ggml/src/ggml-metal/ggml-metal-ops.cpp    | 5 +++++
+ 2 files changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-common.cpp b/ggml/src/ggml-metal/ggml-metal-common.cpp
+index 7c88bce5a..efe2e0d23 100644
+--- a/ggml/src/ggml-metal/ggml-metal-common.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-common.cpp
+@@ -288,7 +288,10 @@ static bool ggml_mem_ranges_check(ggml_mem_ranges_t mrs, ggml_mem_range mr) {
+             continue;
+         }
+ 
+-        if (mr.p0 < cmp.p1 && mr.p1 >= cmp.p0) {
++        // GGML_METAL_RANGE_STRICT (on by default, =0 turns it off): [p0, p1) ranges that only touch (p1 == cmp.p0) do not overlap
++        static int strict = -1;
++        if (strict < 0) { const char * e = getenv("GGML_METAL_RANGE_STRICT"); strict = e ? atoi(e) : 1; }
++        if (mr.p0 < cmp.p1 && (strict ? mr.p1 > cmp.p0 : mr.p1 >= cmp.p0)) {
+             if (mrs->debug > 2) {
+                 GGML_LOG_DEBUG("%s: the %s range buf=%lld, [%lld, %lld) overlaps with a previous %s range buf=%lld, [%lld, %lld)\n",
+                         __func__,
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 69ee69dc5..a5626d9e0 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -271,6 +271,11 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
+             if (fusion) {
+                 // fused kernels write to the last node of the group, not necessarily to the first node's dst
+                 is_concurrent = ggml_mem_ranges_check(ctx->mem_ranges, ctx->node(idx + n_fuse - 1));
++                // the kernel also reads the external inputs of the middle nodes (e.g. the residual of the
++                // second ADD of a MoE tail): check every node of the group, not only the first and the last
++                for (int j = 1; j + 1 < n_fuse && is_concurrent; ++j) {
++                    is_concurrent = ggml_mem_ranges_check(ctx->mem_ranges, ctx->node(idx + j));
++                }
+             }
+         }
+ 
+-- 
+2.54.0 (Apple Git-157)
+

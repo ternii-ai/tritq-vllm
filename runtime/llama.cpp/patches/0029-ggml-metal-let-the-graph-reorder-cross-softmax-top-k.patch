@@ -1,0 +1,86 @@
+From bbf1ef99ad59b7b0d705e6b667895bbd61f98038 Mon Sep 17 00:00:00 2001
+From: Wai Chung <351198037+ternii-ai@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 12:00:02 +0000
+Subject: [PATCH 29/44] ggml-metal: let the graph reorder cross softmax/top-k,
+ flash attention, GDN and HC ops
+
+The concurrency reorder in ggml_metal_graph_optimize only moves nodes
+across a fixed list of ops and stops at any other op. On the TR decode
+graphs that list stops it at every SOFT_MAX / TOP_K / ARGSORT of the MoE
+router, at FLASH_ATTN_EXT, GATED_DELTA_NET and the hyper-connection ops
+(DSV4_HC_*), so independent mat-vecs (the DeltaNet z projection, the
+shared expert gate/up) stay behind barriers they do not need and the
+allocator then reuses their memory, adding write-after-read barriers.
+
+GGML_METAL_REORDER_EXT (on by default, =0 turns it off) adds these ops
+(and FILL, CUMSUM, LIGHTNING_INDEXER, ADD_ID, SQR, SQRT, ARGMAX) to the
+reorderable set. Nodes carrying the TQ state read-through flags
+(GGML_METAL_S2_RSREAD / S2_CONVRS), which read the recurrent cache
+behind the range tracker's back, never move. CONCAT stays a stop: on
+the 35B, moving it changed the logits (LP gate), so it is excluded
+(GGML_METAL_REORDER_EXT_MASK selects the classes, default 0xFD).
+
+The reorder keeps every data dependency, so the values are unchanged:
+greedy text and top-8 log-probabilities bit-identical to r9 on both
+models. Decode barriers per token: 35B 719 -> 662, 180B 1872 -> 1787.
+---
+ ggml/src/ggml-metal/ggml-metal-common.cpp | 35 +++++++++++++++++++++++
+ 1 file changed, 35 insertions(+)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-common.cpp b/ggml/src/ggml-metal/ggml-metal-common.cpp
+index efe2e0d23..6e4042ef3 100644
+--- a/ggml/src/ggml-metal/ggml-metal-common.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-common.cpp
+@@ -447,7 +447,38 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node
+ 
+     // perform reorders only across these types of ops
+     // can be expanded when needed
++    // GGML_METAL_REORDER_EXT (on by default, =0 turns it off): also reorder across the decode ops whose reads and writes are all
++    // visible as src/dst (softmax / top-k / argsort, concat, flash attention, gated delta net, conv, the hyper-connection ops, ...).
++    // Reordering keeps every data dependency, so the values are unchanged.
++    static int reorder_ext = -1;
++    if (reorder_ext < 0) { const char * e = getenv("GGML_METAL_REORDER_EXT"); reorder_ext = e ? atoi(e) : 1; }
++    static int reorder_ext_mask = -1;
++    if (reorder_ext_mask < 0) { const char * e = getenv("GGML_METAL_REORDER_EXT_MASK"); reorder_ext_mask = e ? atoi(e) : 0xFD; }
+     const auto & h_safe = [](ggml_op op) {
++        if (reorder_ext) {
++            int b = 0;
++            switch (op) {
++                case GGML_OP_SOFT_MAX:
++                case GGML_OP_ARGSORT:
++                case GGML_OP_TOP_K: b = 1; break;
++                case GGML_OP_CONCAT: b = 2; break; // measured value-changing on the 35B (LP gate, 11-29): not reordered by default
++                case GGML_OP_FLASH_ATTN_EXT: b = 4; break;
++                case GGML_OP_GATED_DELTA_NET: b = 8; break;
++                case GGML_OP_DSV4_HC_COMB:
++                case GGML_OP_DSV4_HC_PRE:
++                case GGML_OP_DSV4_HC_POST: b = 16; break;
++                case GGML_OP_FILL:
++                case GGML_OP_CUMSUM:
++                case GGML_OP_LIGHTNING_INDEXER:
++                case GGML_OP_ADD_ID:
++                case GGML_OP_SQR:
++                case GGML_OP_SQRT:
++                case GGML_OP_ARGMAX: b = 32; break;
++                default:
++                    break;
++            }
++            if (b & reorder_ext_mask) return true;
++        }
+         switch (op) {
+             case GGML_OP_MUL_MAT:
+             case GGML_OP_MUL_MAT_ID:
+@@ -527,6 +558,10 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node
+                 if (!h_safe(node1.op())) {
+                     break;
+                 }
++                // under GGML_METAL_REORDER_EXT, TQ step-2 nodes (hidden cache reads/writes) keep their place
++                if (reorder_ext && (node1.node->flags & (0x3u << 27))) { // GGML_METAL_S2_RSREAD | GGML_METAL_S2_CONVRS
++                    break;
++                }
+ 
+                 const bool is_empty = node1.is_empty();
+ 
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,1418 @@
+From aedca2d4d0c83214c29ee8b2ebc5f6b8b6fcf47a Mon Sep 17 00:00:00 2001
+From: Wai Chung <351198037+ternii-ai@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 06:42:52 +0000
+Subject: [PATCH 40/44] llama: one-step-ahead greedy decode loop
+ (LLAMA_DECLOOP)
+
+llama_decloop_*: the GPU picks the next token (argmax of the single output row) and the next one-token step is queued
+before the CPU reads anything. The caller waits for the older step, samples from its logits with its own sampler (the
+emitted token is always the sampler's), keeps the queued step if its input was that token, otherwise (wrong prediction,
+end of generation) discards it: its attention / indexer cells are removed and the recurrent state returns to the cell it
+read (ping-pong cells with one spare cell; a lane per cell with its own scheduler, so no graph is rebuilt in the loop).
+Two modes: the token is copied on the GPU (input layer on the GPU, Qwen3.6-35B-A3B), or gated (the token-dependent
+inputs, e.g. the PLE n-gram rows of Qwen3.8-Flash-Next, are set on the CPU after the previous step, then the queued step
+is released). Exact: the logits are bit-identical to the regular path. Off unless LLAMA_DECLOOP is set.
+---
+ include/llama.h                 |  32 ++
+ src/llama-context.cpp           | 631 +++++++++++++++++++++++++++++++-
+ src/llama-context.h             | 100 ++++-
+ src/llama-cparams.h             |   1 +
+ src/llama-graph.cpp             |   9 +
+ src/llama-graph.h               |   9 +
+ src/llama-kv-cache.cpp          |  11 +
+ src/llama-kv-cache.h            |   3 +
+ src/llama-memory-hybrid-idx.cpp |   9 +
+ src/llama-memory-hybrid-idx.h   |   3 +
+ src/llama-memory-hybrid.cpp     |  37 +-
+ src/llama-memory-hybrid.h       |   7 +
+ src/llama-memory-recurrent.cpp  |  12 +-
+ src/llama-memory-recurrent.h    |   2 +
+ src/llama-model.cpp             |  45 +++
+ src/models/qwen4exp.cpp         |   2 +
+ 16 files changed, 891 insertions(+), 22 deletions(-)
+
+diff --git a/include/llama.h b/include/llama.h
+index f288ddce0..9c0daf0f4 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -1136,6 +1136,38 @@ extern "C" {
+     // and is not necessary to call it explicitly in most cases
+     LLAMA_API void llama_synchronize(struct llama_context * ctx);
+ 
++    //
++    // (tr) one-step-ahead greedy decode loop, LLAMA_DECLOOP=1 (Metal, one sequence, hybrid attention + recurrent models)
++    //
++    // With the loop on, every decode with exactly one output row also computes the GPU argmax of that row ("recorded step").
++    // llama_decloop_submit() queues a one-token decode whose input token is that GPU argmax, before the CPU has read anything,
++    // so the GPU never idles between tokens. The caller then waits for the older step, samples from its logits with its own
++    // (unchanged) sampler, and either keeps the queued step (its input was right) or discards it (wrong token, end of
++    // generation): the discarded step's attention cells are removed and the recurrent state returns to the cell it read
++    // (ping-pong cells), so the memory is exactly as if the step never ran.
++    LLAMA_API bool        llama_decloop_available(const struct llama_context * ctx);
++    // turn the loop on/off for this context (rebuilds the decode graph once); ignored when not available
++    LLAMA_API void        llama_decloop_set      (struct llama_context * ctx, bool on);
++    // queue a one-token decode of seq_id at pos, input = GPU argmax of the last recorded step; 0 on success
++    LLAMA_API int32_t     llama_decloop_submit   (struct llama_context * ctx, llama_pos pos, llama_seq_id seq_id);
++    // wait for the oldest recorded step that was not waited yet; its logits become readable with llama_get_logits_ith()
++    // (any index of that step, or -1) without waiting for the newer queued step; returns its GPU argmax
++    LLAMA_API llama_token llama_decloop_wait     (struct llama_context * ctx);
++    // gated mode (models whose token-dependent inputs are computed on the CPU, e.g. the PLE n-gram rows): give the queued step
++    // its input token right after llama_decloop_wait() returned it; a no-op in the device-token mode
++    LLAMA_API void        llama_decloop_go       (struct llama_context * ctx, llama_token token);
++    // the newest queued step had the right input token: release its rollback point
++    LLAMA_API void        llama_decloop_keep     (struct llama_context * ctx, llama_token token);
++    // the newest queued step must not count: undo it in the memory (no GPU wait)
++    LLAMA_API void        llama_decloop_discard  (struct llama_context * ctx);
++    // for the next decode of ctx only: rows [dst_row0, dst_row0 + n_rows) of the state-embedding input (llama_batch_ext embd_state,
++    // e.g. an MTP draft context) are copied on the GPU from rows [src_row0, ...) of the h_nextn output of src's last decode
++    // (which may still be running): no CPU read of src. Returns false (nothing set) when src's last decode was not one ubatch.
++    LLAMA_API bool        llama_decloop_h_from   (struct llama_context * ctx, struct llama_context * src, int32_t dst_row0, int32_t src_row0, int32_t n_rows);
++    // end of generation outside the normal flow (abort, release): wait for the kept steps, undo the newest queued one
++    LLAMA_API void        llama_decloop_cancel   (struct llama_context * ctx);
++    LLAMA_API int32_t     llama_decloop_n_pending(const struct llama_context * ctx);
++
+     // Token logits obtained from the last call to llama_decode()
+     // The logits for which llama_batch.logits[i] != 0 are stored contiguously
+     // in the order they have appeared in the batch.
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 6e2ea6d63..ee4d6ced7 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -7,6 +7,7 @@
+ #include "llama-batch.h"
+ #include "llama-io.h"
+ #include "llama-memory.h"
++#include "llama-memory-hybrid.h"
+ #include "llama-mmap.h"
+ #include "llama-model.h"
+ #include "llama-moe-cache.h"
+@@ -769,6 +770,11 @@ void llama_context::sched_reserve() {
+     gf_res_reserve.reset(new llm_graph_result(max_nodes));
+     gf_res_prev_active = nullptr;
+ 
++    // (tr decode loop) the compute buffers move: no recorded argmax survives, lane 1 rebuilds
++    dl.res1_active   = false;
++    dl.sched_safe[0] = dl.sched_safe[1] = false;
++    dl.last_lane     = -1;
++
+     sched_new(max_nodes, cparams.pipeline_parallel);
+ 
+     llama_memory_context_ptr mctx;
+@@ -904,6 +910,11 @@ void llama_context::synchronize() {
+         return;
+     }
+ 
++    // (tr decode loop) never wait behind a closed gate
++    if (dl.gated.pending) {
++        decloop_go(LLAMA_TOKEN_NULL);
++    }
++
+     ggml_backend_sched_synchronize(sched.get());
+ 
+     // FIXME: if multiple single tokens are evaluated without a synchronization,
+@@ -1542,14 +1553,28 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+         return nullptr;
+     }
+ 
+-    auto * res = get_gf_res_prev();
++    // (tr decode loop) a one-token, one-output step while decloop is on runs in the lane of the recurrent cell it writes;
++    // lane 1 has its own scheduler and graph
++    const int dl_lane = decloop_lane_of(ubatch, mctx);
++    if (dl_lane == 1) {
++        decloop_init_lane1();
++    }
++    ggml_backend_sched_t sc = dl_lane == 1 ? dl.sched1.get() : sched.get();
++    cur_sched = sc;
++
++    auto * res = dl_lane == 1 ? dl.res1.get() : get_gf_res_prev();
+     auto * gf  = res->get_gf();
+ 
+     // the new graph parameters
+     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
+-    const auto gparams = graph_params(res, ubatch, mctx, gtype);
++    auto gparams = graph_params(res, ubatch, mctx, gtype);
++    gparams.sched = sc;
++
++    const bool res_active = dl_lane == 1 ? dl.res1_active : gf_res_prev_active == res;
++    bool reused = false;
+ 
+-    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
++    if (!graph_reuse_disable && res_active && res->can_reuse(gparams)) {
++        reused = true;
+         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
+ 
+         // with pipeline parallelism, the previous graph_compute_async may still be running
+@@ -1561,11 +1586,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+ 
+         n_reused++;
+     } else {
+-        gf_res_prev_active = nullptr;
++        if (dl_lane == 1) {
++            dl.res1_active = false;
++        } else {
++            gf_res_prev_active = nullptr;
++        }
+         res->reset();
+ 
+-        ggml_backend_sched_reset(sched.get());
+-        ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
++        ggml_backend_sched_reset(sc);
++        ggml_backend_sched_set_eval_callback(sc, cparams.cb_eval, cparams.cb_eval_user_data);
+ 
+         //const auto t_start_us = ggml_time_us();
+ 
+@@ -1579,13 +1608,17 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+             return nullptr;
+         }
+ 
+-        if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
++        if (!ggml_backend_sched_alloc_graph(sc, gf)) {
+             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
+             ret = GGML_STATUS_ALLOC_FAILED;
+             return nullptr;
+         }
+ 
+-        gf_res_prev_active = res;
++        if (dl_lane == 1) {
++            dl.res1_active = true;
++        } else {
++            gf_res_prev_active = res;
++        }
+     }
+ 
+     // set the input data for the input tensors
+@@ -1598,7 +1631,98 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+     }
+ 
+-    const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
++    // (tr decode loop) the user inputs of a lane step are copied without synchronizing the backend: the lane's previous step
++    // (the last use of this scheduler's input copies) must have completed - known from its event, or a full sync when this
++    // scheduler ran anything else since (a prompt, a rebuilt graph). A queued step takes its token from the GPU argmax of the
++    // previous recorded step.
++    if (dl_lane >= 0) {
++        if (reused && dl.ev_used[dl_lane] && dl.sched_safe[dl_lane]) {
++            ggml_backend_event_synchronize(dl.ev[dl_lane]);
++        } else {
++            ggml_backend_sched_synchronize(sc);
++        }
++        ggml_backend_sched_set_async_inputs(sc, 2);
++        if (dl.submitting && dl.mode == 1) {
++            GGML_ASSERT(dl.last_lane >= 0 && res->get_inp_tokens() != nullptr);
++            ggml_backend_sched_set_input_device_src(sc, res->get_inp_tokens(), dl.dev_tok[dl.last_lane]);
++        }
++    } else if (cparams.decloop) {
++        dl.sched_safe[0] = false;
++    }
++
++    // (tr decode loop) state-embedding rows taken on the device from another context's last h_nextn output (llama_decloop_h_from)
++    if (dl.hreq.src != nullptr) {
++        auto & hr = dl.hreq;
++        ggml_tensor * hsrc = hr.src->decloop_last_h();
++        ggml_tensor * hdst = nullptr;
++        for (auto & inp : res->inputs) {
++            if (auto * eh = dynamic_cast<llm_graph_input_embd_h *>(inp.get())) {
++                hdst = eh->h;
++            }
++        }
++        if (hsrc && hdst && hdst->ne[0] == hsrc->ne[0] && hsrc->type == GGML_TYPE_F32 && hdst->type == GGML_TYPE_F32 &&
++                hr.dst_row0 + hr.n_rows <= hdst->ne[1] && hr.src_row0 + hr.n_rows <= hsrc->ne[1] && ggml_is_contiguous(hsrc)) {
++            static thread_local ggml_tensor alias;
++            alias = *hsrc;
++            alias.data = (char *) hsrc->data + (size_t) hr.src_row0*hsrc->nb[1];
++            alias.view_src = nullptr;
++            alias.buffer = hsrc->view_src ? hsrc->view_src->buffer : hsrc->buffer;
++            // the backend of the source context that owns the rows' buffer (waited for if the copy cannot be done on the device)
++            ggml_backend_t src_be = nullptr;
++            ggml_backend_dev_t src_dev = alias.buffer ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(alias.buffer)) : nullptr;
++            for (auto & be : hr.src->backends) {
++                if (src_dev && ggml_backend_get_device(be.get()) == src_dev) {
++                    src_be = be.get();
++                    break;
++                }
++            }
++            ggml_backend_sched_set_input_device_rows(sc, hdst, &alias, src_be, (size_t) hr.dst_row0*hdst->nb[1], (size_t) hr.n_rows*hdst->nb[1]);
++        } else {
++            LLAMA_LOG_ERROR("%s: decode loop: cannot take the state rows on the device\n", __func__);
++            ret = GGML_STATUS_FAILED;
++            hr.src = nullptr;
++            return nullptr;
++        }
++        hr.src = nullptr;
++    }
++
++    // (tr decode loop) gated step: queue the GPU splits behind the gate; the CPU splits and the input copies run in decloop_go()
++    if (dl_lane >= 0 && dl.submitting && dl.mode == 2) {
++        ggml_backend_sched_set_async_inputs(sc, 0);
++        ggml_backend_sched_set_input_device_src(sc, nullptr, nullptr);
++        const auto st = graph_compute(res->get_gf(), false, sc, true);
++        if (st != GGML_STATUS_SUCCESS) {
++            LLAMA_LOG_ERROR("%s: gated compute failed (%d)\n", __func__, (int) st);
++            ret = st;
++            return nullptr;
++        }
++        dl.gated.pending = true;
++        dl.gated.ubatch  = ubatch;
++        dl.gated.res     = res;
++        dl.gated.sc      = sc;
++        dl.gated.pos     = ubatch.pos[0];
++        dl.gated.seq     = ubatch.seq_id[0][0];
++        ret = GGML_STATUS_SUCCESS;
++        return res;
++    }
++
++    {
++        static const bool dbg = getenv("LLAMA_DECLOOP_DEBUG") != nullptr;
++        if (dbg && cparams.decloop) {
++            const auto * hctx = dynamic_cast<const llama_memory_hybrid_context *>(mctx);
++            const auto * rc = hctx ? hctx->get_recr() : nullptr;
++            LLAMA_LOG_INFO("decloop-dbg: ubatch n %u pos0 %d lane %d reused %d sub %d head %d rs_z %d s_copy0 %d n_rs %u safe %d/%d evu %d/%d last_lane %d pinned %d\n",
++                ubatch.n_tokens, ubatch.pos ? ubatch.pos[0] : -1, dl_lane, (int) reused, (int) dl.submitting,
++                rc ? (int) rc->get_head() : -1, rc ? rc->get_rs_z() : -9, rc ? rc->s_copy(0) : -9, rc ? rc->get_n_rs() : 0,
++                (int) dl.sched_safe[0], (int) dl.sched_safe[1], (int) dl.ev_used[0], (int) dl.ev_used[1], dl.last_lane, (int) dl.pinned);
++        }
++    }
++
++    const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1, sc);
++    if (dl_lane >= 0) {
++        ggml_backend_sched_set_async_inputs(sc, 0);
++        ggml_backend_sched_set_input_device_src(sc, nullptr, nullptr);
++    }
+     if (status != GGML_STATUS_SUCCESS) {
+         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
+         ret = status;
+@@ -1935,6 +2059,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+     }
+     embd_seq.clear();
+ 
++    // (tr decode loop) a regular decode ends the view of the last waited step
++    if (!dl.submitting) {
++        dl.view_lane = -1;
++    }
++
+     if (t_compute_start_us == 0) {
+         t_compute_start_us = ggml_time_us();
+     }
+@@ -2008,9 +2137,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+ 
+     int64_t n_outputs_prev = 0;
+     int64_t n_tokens_prev  = 0;
++    int     n_ubatches     = 0;
++    dl.last_h = nullptr;
+ 
+     do {
+         const auto & ubatch = mctx->get_ubatch();
++        n_ubatches++;
+ 
+         // count the outputs in this ubatch
+         {
+@@ -2076,13 +2208,23 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+             t_embd = res->get_embd_pooled();
+         }
+ 
++        // (tr decode loop) record the step: GPU argmax copied out + read back + token event, before the logits read-back
++        const int dl_rec_lane = res->get_argmax() ? decloop_rec_lane(mctx.get()) : -1;
++        if (dl_rec_lane >= 0) {
++            decloop_record(res, cur_sched, dl_rec_lane);
++        }
++
+         // extract logits
+         if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
+-            ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
++            ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(cur_sched, t_logits);
+             GGML_ASSERT(backend_res != nullptr);
+             GGML_ASSERT(logits.data != nullptr);
+ 
+             float * logits_out = logits.data + n_outputs_prev*n_vocab;
++            // (tr decode loop) a queued step reads its logits into its lane slot: the caller still reads the previous step's
++            if (dl_rec_lane >= 0 && dl.submitting) {
++                logits_out = dl.logits[dl_rec_lane];
++            }
+ 
+             if (n_outputs) {
+                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
+@@ -2093,7 +2235,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+ 
+         // extract embeddings
+         if (embd.data && t_embd && n_outputs > 0) {
+-            ggml_backend_t backend_embd = ggml_backend_sched_get_tensor_backend(sched.get(), t_embd);
++            ggml_backend_t backend_embd = ggml_backend_sched_get_tensor_backend(cur_sched, t_embd);
+             GGML_ASSERT(backend_embd != nullptr);
+ 
+             switch (cparams.pooling_type) {
+@@ -2151,6 +2293,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+             }
+         }
+ 
++        // (tr decode loop) the device tensor of this ubatch's h_nextn rows (valid for the whole batch only if it is one ubatch)
++        dl.last_h = (n_ubatches == 1 && t_h_nextn) ? t_h_nextn : nullptr;
++
+         // [TAG_EXTRACT_TARGET_EMBEDDINGS]
+         bool extract_all_idxs = extract_layer_inputs(res, n_tokens_prev, ubatch.n_tokens);
+ 
+@@ -2162,7 +2307,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+             const int64_t offset = masked ? n_outputs_prev  : n_tokens_prev;
+ 
+             if (embd_nextn.data && t_h_nextn && n_rows > 0 && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE) {
+-                ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(sched.get(), t_h_nextn);
++                ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(cur_sched, t_h_nextn);
+                 GGML_ASSERT(backend_h != nullptr);
+ 
+                 const uint32_t n_embd  = hparams.n_embd_out();
+@@ -2185,16 +2330,26 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+             const auto stride = n_vocab;
+ 
+             // async copy the sampling data from the backend to the host
+-            copy_tensor_async_rows(res->t_sampled,        sampling.sampled,    1,      n_outputs_prev, sched.get());
+-            copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, sched.get(), &sampling.logits_count);
+-            copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, sched.get(), &sampling.probs_count);
+-            copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
++            copy_tensor_async_rows(res->t_sampled,        sampling.sampled,    1,      n_outputs_prev, cur_sched);
++            copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, cur_sched, &sampling.logits_count);
++            copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, cur_sched, &sampling.probs_count);
++            copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, cur_sched, &sampling.candidates_count);
++        }
++
++        // (tr decode loop) the step is complete after this event (logits read back)
++        if (dl_rec_lane >= 0) {
++            decloop_record_done(cur_sched, dl_rec_lane);
+         }
+ 
+         n_outputs_prev += n_outputs;
+         n_tokens_prev  += ubatch.n_tokens;
+     } while (mctx->next());
+ 
++    // (tr decode loop) a gated step reads its memory context again when its token arrives
++    if (dl.gated.pending && !dl.gated.mctx) {
++        dl.gated.mctx = std::move(mctx);
++    }
++
+     // set to total number of outputs in the batch, for use in llama_get_logits_ith
+     n_outputs = n_outputs_all;
+ 
+@@ -2214,6 +2369,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+             }
+         }
+ 
++        if (n_outputs == 1 && !dl.pending.empty() && dl.pending.back().out_idx < 0) {
++            dl.pending.back().out_idx = (int32_t) out_ids[0];
++        }
++
+         // make the outputs have the same order they had in the user-provided batch
+         // note: this is mostly relevant for recurrent models atm
+         if (!sorted_output && n_outputs > 1) {
+@@ -2759,9 +2918,20 @@ void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph
+             lctx->n_reallocs_same, lctx->n_reallocs_diff);
+ }
+ 
++void llama_context::decloop_gate_arm_cb(ggml_backend_t backend, void * user_data) {
++    auto * lctx = static_cast<llama_context *>(user_data);
++    lctx->dl.gated.be = backend;
++    lctx->dl.gated.v  = lctx->dl.gate_arm(backend);
++}
++
+ ggml_status llama_context::graph_compute(
+             ggml_cgraph * gf,
+-                   bool   batched) {
++                   bool   batched,
++   ggml_backend_sched_t   sc,
++                   bool   gated) {
++    if (sc == nullptr) {
++        sc = sched.get();
++    }
+     int n_threads        = batched ? cparams.n_threads_batch : cparams.n_threads;
+     ggml_threadpool_t tp = batched ? threadpool_batch        : threadpool;
+ 
+@@ -2780,7 +2950,8 @@ ggml_status llama_context::graph_compute(
+ 
+     copy_experts.reset();
+ 
+-    auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
++    auto status = gated ? ggml_backend_sched_graph_compute_gated(sc, gf, decloop_gate_arm_cb, this)
++                        : ggml_backend_sched_graph_compute_async(sc, gf);
+     if (status != GGML_STATUS_SUCCESS) {
+         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
+     }
+@@ -4249,17 +4420,413 @@ void llama_set_warmup(llama_context * ctx, bool warmup) {
+     ctx->set_warmup(warmup);
+ }
+ 
++
++//
++// (tr decode loop) one-step-ahead greedy decode
++//
++
++static int decloop_head_lane(const llama_memory_context_i * mctx) {
++    const auto * hctx = dynamic_cast<const llama_memory_hybrid_context *>(mctx);
++    if (!hctx || !hctx->get_recr()) {
++        return 0;
++    }
++    return (int) (hctx->get_recr()->get_head() & 1);
++}
++
++int llama_context::decloop_rec_lane(const llama_memory_context_i * mctx) const {
++    return decloop_head_lane(mctx);
++}
++
++int llama_context::decloop_lane_of(const llama_ubatch & ubatch, llama_memory_context_i * mctx) const {
++    if (!cparams.decloop || dl.avail != 1 || ubatch.n_tokens != 1 || n_outputs != 1) {
++        return -1;
++    }
++    return decloop_head_lane(mctx);
++}
++
++bool llama_context::decloop_available() const {
++    if (dl.avail >= 0) {
++        return dl.avail == 1;
++    }
++    auto & d = const_cast<decloop_state &>(dl);
++    d.avail = 0;
++    if (!llama_decloop_spare()) {
++        return false;
++    }
++    const char * why = nullptr;
++    const char * env = getenv("LLAMA_DECLOOP");
++    ggml_backend_dev_t embd_dev = (model.tok_embd && model.tok_embd->buffer) ?
++        ggml_backend_buft_get_device(ggml_backend_buffer_get_type(model.tok_embd->buffer)) : nullptr;
++    const bool embd_gpu = embd_dev != nullptr && ggml_backend_dev_type(embd_dev) != GGML_BACKEND_DEVICE_TYPE_CPU;
++    // mode 1 (device token) needs the input layer on the GPU; otherwise, or with LLAMA_DECLOOP=2, the gated mode
++    d.mode = (embd_gpu && atoi(env) == 1) ? 1 : 2;
++    if (d.mode == 2) {
++        for (auto & b : backends) {
++            ggml_backend_dev_t dev = ggml_backend_get_device(b.get());
++            if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
++                continue;
++            }
++            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
++            auto * fa = (uint64_t (*)(ggml_backend_t))           ggml_backend_reg_get_proc_address(reg, "ggml_backend_metal_gate_arm");
++            auto * fo = (void     (*)(ggml_backend_t, uint64_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_metal_gate_open");
++            if (fa && fo) {
++                d.gate_arm  = fa;
++                d.gate_open = fo;
++                break;
++            }
++        }
++    }
++    if (dynamic_cast<const llama_memory_hybrid *>(memory.get()) == nullptr) {
++        why = "memory is not a hybrid (attention + recurrent) memory";
++    } else if (d.mode == 2 && (!d.gate_arm || !d.gate_open)) {
++        why = "the GPU backend has no gate (Metal only)";
++    } else if (cparams.n_seq_max != 1 || cparams.n_rs_seq != 0) {
++        why = "needs one sequence and no rollback snapshots";
++    } else if (moe_cache) {
++        why = "MoE expert cache active";
++    }
++    if (why) {
++        LLAMA_LOG_WARN("%s: LLAMA_DECLOOP: not available (%s)\n", __func__, why);
++        return false;
++    }
++    d.avail = 1;
++    LLAMA_LOG_INFO("%s: LLAMA_DECLOOP: one-step-ahead decode loop available (%s)\n", __func__,
++            d.mode == 1 ? "token copied on the GPU" : "gated: token-dependent inputs after the previous step");
++    return true;
++}
++
++void llama_context::decloop_set(bool on) {
++    on = on && decloop_available() && sampling.samplers.empty();
++    if (on == cparams.decloop) {
++        return;
++    }
++    if (!on) {
++        synchronize();
++        if (dl.pinned) {
++            static_cast<llama_memory_hybrid *>(memory.get())->decloop_unpin();
++            dl.pinned = false;
++        }
++        dl.pending.clear();
++        dl.view_lane = -1;
++        dl.last_lane = -1;
++    }
++    dl.sched_safe[0] = false;
++    cparams.decloop = on;
++}
++
++void llama_context::decloop_init_lane1() {
++    if (dl.lane1_init) {
++        return;
++    }
++    dl.lane1_init = true;
++    const uint32_t n_tokens  = std::min(cparams.n_ctx, cparams.n_ubatch);
++    const size_t   max_nodes = graph_max_nodes(n_tokens);
++    dl.sched1.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, false, cparams.op_offload));
++    ggml_backend_sched_set_copy_callback(dl.sched1.get(), sched_copy_experts, this);
++    ggml_backend_sched_set_realloc_callback(dl.sched1.get(), sched_graph_realloc, this);
++    dl.res1.reset(new llm_graph_result(max_nodes));
++    dl.res1_active = false;
++}
++
++void llama_context::decloop_record(const llm_graph_result * res, ggml_backend_sched_t sc, int lane) {
++    ggml_tensor * am = res->get_argmax();
++    ggml_backend_t be = ggml_backend_sched_get_tensor_backend(sc, am);
++    GGML_ASSERT(be != nullptr);
++
++    if (dl.tok[lane] == nullptr) {
++        const size_t pg = 16384;
++        const int64_t n_vocab = model.vocab.n_tokens();
++        dl.logits_bytes = ((size_t) n_vocab*sizeof(float) + pg - 1)/pg*pg;
++        for (int i = 0; i < 2; ++i) {
++            void * p = nullptr;
++            GGML_ASSERT(posix_memalign(&p, pg, dl.logits_bytes) == 0);
++            dl.logits[i] = (float *) p;
++            GGML_ASSERT(posix_memalign(&p, pg, pg) == 0);
++            dl.tok[i] = (int32_t *) p;
++            dl.tok[i][0] = -1;
++        }
++    }
++    if (dl.ev[lane] == nullptr) {
++        dl.ev[lane]     = ggml_backend_event_new(ggml_backend_get_device(be));
++        dl.ev_tok[lane] = ggml_backend_event_new(ggml_backend_get_device(be));
++        GGML_ASSERT(dl.ev[lane] != nullptr && dl.ev_tok[lane] != nullptr);
++    }
++    if (!dl.tok_buf) {
++        ggml_init_params ip = { 2*ggml_tensor_overhead(), nullptr, true };
++        dl.tok_ctx.reset(ggml_init(ip));
++        for (int i = 0; i < 2; ++i) {
++            dl.dev_tok[i] = ggml_new_tensor_1d(dl.tok_ctx.get(), GGML_TYPE_I32, 1);
++            ggml_format_name(dl.dev_tok[i], "decloop_dev_tok_%d", i);
++        }
++        dl.tok_buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(dl.tok_ctx.get(), ggml_backend_get_default_buffer_type(be)));
++        GGML_ASSERT(dl.tok_buf);
++    }
++    dl.backend = be;
++
++    // queue order: the step's graph, this copy, the read-back, the event
++    ggml_backend_tensor_copy_async(be, be, am, dl.dev_tok[lane]);
++    ggml_backend_tensor_get_async(be, dl.dev_tok[lane], dl.tok[lane], 0, sizeof(int32_t));
++    ggml_backend_event_record(dl.ev_tok[lane], be);
++
++    dl.last_lane = lane;
++
++    dl.pending.push_back({ lane, dl.submitting, dl.submitting ? dl.sub_pos : -1, dl.submitting ? dl.sub_seq : -1, -1 });
++}
++
++void llama_context::decloop_record_done(ggml_backend_sched_t sc, int lane) {
++    ggml_backend_event_record(dl.ev[lane], dl.backend);
++    dl.ev_used[lane] = true;
++    // a lane step's scheduler is "safe" for direct input copies once its event is recorded
++    dl.sched_safe[lane] = (sc == (lane == 1 ? dl.sched1.get() : sched.get()));
++}
++
++int32_t llama_context::decloop_submit(llama_pos pos, llama_seq_id seq_id) {
++    if (!cparams.decloop || dl.avail != 1 || dl.last_lane < 0 || dl.pinned) {
++        return -1;
++    }
++    auto * hyb = static_cast<llama_memory_hybrid *>(memory.get());
++    hyb->decloop_pin(seq_id);
++    dl.pinned = true;
++
++    llama_token  tok   = 0; // placeholder: the token input is copied on the GPU from the previous argmax
++    llama_pos    p     = pos;
++    int32_t      n_sid = 1;
++    llama_seq_id sid   = seq_id;
++    llama_seq_id * sids[1] = { &sid };
++    int8_t       lg    = 1;
++    llama_batch b = { 1, &tok, nullptr, &p, &n_sid, sids, &lg };
++
++    dl.submitting = true;
++    dl.sub_pos = pos;
++    dl.sub_seq = seq_id;
++    const size_t n_pend = dl.pending.size();
++    const int ret = decode(b);
++    dl.submitting = false;
++
++    if (ret != 0 || dl.pending.size() != n_pend + 1 || !dl.pending.back().ahead) {
++        LLAMA_LOG_ERROR("%s: queued decode failed (ret = %d)\n", __func__, ret);
++        synchronize();
++        hyb->decloop_restore(seq_id, pos);
++        dl.pinned = false;
++        if (dl.pending.size() > n_pend) {
++            dl.pending.pop_back();
++        }
++        dl.last_lane = -1;
++        return ret != 0 ? ret : -1;
++    }
++    dl.n_submit++;
++    return 0;
++}
++
++llama_token llama_context::decloop_wait() {
++    if (dl.pending.empty()) {
++        return LLAMA_TOKEN_NULL;
++    }
++    const decloop_step st = dl.pending.front();
++    dl.pending.erase(dl.pending.begin());
++
++    // the token is enough to queue (or release) the next step; the logits are waited for when first read
++    ggml_backend_event_synchronize(dl.ev_tok[st.lane]);
++    dl.t_wait_us = ggml_time_us();
++
++    dl.view_lane  = st.lane;
++    dl.view_ahead = st.ahead;
++    dl.view_idx   = st.out_idx;
++    dl.view_ready = false;
++
++    if (!cparams.no_perf && t_compute_start_us != 0) {
++        // one decode per waited step (the regular path counts at synchronize)
++        n_eval++;
++    }
++
++    return dl.tok[st.lane][0];
++}
++
++void llama_context::decloop_keep(llama_token token) {
++    GGML_UNUSED(token);
++    if (dl.pinned) {
++        static_cast<llama_memory_hybrid *>(memory.get())->decloop_unpin();
++        dl.pinned = false;
++    }
++}
++
++void llama_context::decloop_discard() {
++    if (dl.pending.empty() || !dl.pending.back().ahead || !dl.pinned) {
++        LLAMA_LOG_ERROR("%s: no queued step to discard\n", __func__);
++        return;
++    }
++    const decloop_step st = dl.pending.back();
++    dl.pending.pop_back();
++    // a gated step that never got its token still runs (placeholder inputs) before it is undone
++    decloop_go(LLAMA_TOKEN_NULL);
++    static_cast<llama_memory_hybrid *>(memory.get())->decloop_restore(st.seq_id, st.pos);
++    dl.pinned = false;
++    // the caller has read the waited step; from here llama_synchronize() waits for the discarded step again
++    dl.view_lane = -1;
++    // the next queued step needs a recorded predecessor that was not discarded
++    dl.last_lane = -1;
++    dl.n_discard++;
++}
++
++void llama_context::decloop_cancel() {
++    // older steps were kept: wait for them; the newest queued (pinned) step is undone
++    while (dl.pending.size() > 1) {
++        decloop_wait();
++    }
++    if (!dl.pending.empty()) {
++        if (dl.pending.back().ahead && dl.pinned) {
++            decloop_discard();
++        } else {
++            decloop_wait();
++        }
++    }
++    dl.view_lane = -1;
++}
++
++void llama_context::decloop_go(llama_token token) {
++    if (!dl.gated.pending) {
++        return;
++    }
++    static const bool dbg = getenv("LLAMA_DECLOOP_DEBUG") != nullptr;
++    const int64_t t0 = dbg ? ggml_time_us() : 0;
++    int64_t t1 = 0, t2 = 0;
++    auto & g = dl.gated;
++    g.pending = false;
++    if (token != LLAMA_TOKEN_NULL && g.ubatch.token) {
++        // the queued step's token: the ubatch (token inputs), the attention cell (n-gram history of later steps)
++        const_cast<llama_token *>(g.ubatch.token)[0] = token;
++        if (model.hparams.ple_n_heads > 0) {
++            static_cast<llama_memory_hybrid *>(memory.get())->get_mem_attn()->decloop_set_tok(g.seq, g.pos, token);
++        }
++        g.res->set_inputs_token_dependent(&g.ubatch);
++    }
++    if (dbg) { t1 = ggml_time_us(); }
++    // the CPU splits of a one-token step are a few rows of get_rows: one thread avoids waking the pool (same result, rows are
++    // independent); LLAMA_DECLOOP_CPU_THREADS overrides
++    static const int n_thr_go = getenv("LLAMA_DECLOOP_CPU_THREADS") ? atoi(getenv("LLAMA_DECLOOP_CPU_THREADS")) : 1;
++    if (n_thr_go > 0) {
++        for (const auto & fn : set_n_threads_fns) {
++            fn.second(fn.first, n_thr_go);
++        }
++    }
++    const auto st = ggml_backend_sched_gated_finish(g.sc);
++    if (n_thr_go > 0) {
++        for (const auto & fn : set_n_threads_fns) {
++            fn.second(fn.first, cparams.n_threads);
++        }
++    }
++    if (dbg) { t2 = ggml_time_us(); }
++    // open the gate whatever happened: queued work must never wait forever
++    dl.gate_open(g.be, g.v);
++    if (dbg) {
++        const int64_t t3 = ggml_time_us();
++        LLAMA_LOG_INFO("decloop-go: since wait %lld us, inputs %lld us, finish %lld us, open %lld us\n", (long long) (t0 - dl.t_wait_us),
++            (long long) (t1 - t0), (long long) (t2 - t1), (long long) (t3 - t2));
++    }
++    g.mctx.reset();
++    if (st != GGML_STATUS_SUCCESS) {
++        LLAMA_LOG_ERROR("%s: gated finish failed (%d)\n", __func__, (int) st);
++    }
++}
++
++void llama_context::decloop_h_from(llama_context * src, int32_t dst_row0, int32_t src_row0, int32_t n_rows) {
++    dl.hreq.src      = src;
++    dl.hreq.dst_row0 = dst_row0;
++    dl.hreq.src_row0 = src_row0;
++    dl.hreq.n_rows   = n_rows;
++}
++
++int32_t llama_context::decloop_n_pending() const {
++    return (int32_t) dl.pending.size();
++}
++
++float * llama_context::decloop_view(int32_t i) {
++    if (dl.view_lane < 0) {
++        return nullptr;
++    }
++    if (i >= 0 && i != dl.view_idx) {
++        LLAMA_LOG_WARN("%s: decode loop: logits %d requested, the waited step's output is %d\n", __func__, i, dl.view_idx);
++    }
++    if (!dl.view_ready) {
++        ggml_backend_event_synchronize(dl.ev[dl.view_lane]);
++        dl.view_ready = true;
++    }
++    return dl.view_ahead ? dl.logits[dl.view_lane] : logits.data;
++}
++
++
++//
++// (tr decode loop) C API
++//
++
++bool llama_decloop_available(const llama_context * ctx) {
++    return ctx->decloop_available();
++}
++
++void llama_decloop_set(llama_context * ctx, bool on) {
++    ctx->decloop_set(on);
++}
++
++int32_t llama_decloop_submit(llama_context * ctx, llama_pos pos, llama_seq_id seq_id) {
++    return ctx->decloop_submit(pos, seq_id);
++}
++
++llama_token llama_decloop_wait(llama_context * ctx) {
++    return ctx->decloop_wait();
++}
++
++void llama_decloop_keep(llama_context * ctx, llama_token token) {
++    ctx->decloop_keep(token);
++}
++
++void llama_decloop_discard(llama_context * ctx) {
++    ctx->decloop_discard();
++}
++
++void llama_decloop_go(llama_context * ctx, llama_token token) {
++    ctx->decloop_go(token);
++}
++
++bool llama_decloop_h_from(llama_context * ctx, llama_context * src, int32_t dst_row0, int32_t src_row0, int32_t n_rows) {
++    if (src == nullptr || src->decloop_last_h() == nullptr || n_rows <= 0) {
++        return false;
++    }
++    ctx->decloop_h_from(src, dst_row0, src_row0, n_rows);
++    return true;
++}
++
++void llama_decloop_cancel(llama_context * ctx) {
++    ctx->decloop_cancel();
++}
++
++int32_t llama_decloop_n_pending(const llama_context * ctx) {
++    return ctx->decloop_n_pending();
++}
++
+ void llama_synchronize(llama_context * ctx) {
++    // (tr decode loop) after llama_decloop_wait() the waited step is complete and the newer queued step must keep running
++    if (ctx->decloop_view_active()) {
++        return;
++    }
+     ctx->synchronize();
+ }
+ 
+ float * llama_get_logits(llama_context * ctx) {
++    if (float * v = ctx->decloop_view(-1)) {
++        return v;
++    }
++
+     ctx->synchronize();
+ 
+     return ctx->get_logits();
+ }
+ 
+ float * llama_get_logits_ith(llama_context * ctx, int32_t i) {
++    // (tr decode loop) the waited step's logits, without synchronizing the step queued after it
++    if (float * v = ctx->decloop_view(i)) {
++        return v;
++    }
++
+     ctx->synchronize();
+ 
+     float * res = nullptr;
+@@ -4334,42 +4901,70 @@ bool llama_set_sampler(llama_context * ctx, llama_seq_id seq_id, llama_sampler *
+ }
+ 
+ llama_token llama_get_sampled_token_ith(llama_context * ctx, int32_t i) {
++    // (tr decode loop) no backend samplers with the loop: the waited step has no sampled outputs, do not wait
++    if (ctx->decloop_view_active()) {
++        return LLAMA_TOKEN_NULL;
++    }
+     ctx->synchronize();
+ 
+     return ctx->get_sampled_token_ith(i);
+ }
+ 
+ float * llama_get_sampled_probs_ith(llama_context * ctx, int32_t i) {
++    // (tr decode loop) no backend samplers with the loop: the waited step has no sampled outputs, do not wait
++    if (ctx->decloop_view_active()) {
++        return nullptr;
++    }
+     ctx->synchronize();
+ 
+     return ctx->get_sampled_probs_ith(i);
+ }
+ 
+ float * llama_get_sampled_logits_ith(llama_context * ctx, int32_t i) {
++    // (tr decode loop) no backend samplers with the loop: the waited step has no sampled outputs, do not wait
++    if (ctx->decloop_view_active()) {
++        return nullptr;
++    }
+     ctx->synchronize();
+ 
+     return ctx->get_sampled_logits_ith(i);
+ }
+ 
+ llama_token * llama_get_sampled_candidates_ith(llama_context * ctx, int32_t i) {
++    // (tr decode loop) no backend samplers with the loop: the waited step has no sampled outputs, do not wait
++    if (ctx->decloop_view_active()) {
++        return nullptr;
++    }
+     ctx->synchronize();
+ 
+     return const_cast<llama_token *>(ctx->get_sampled_candidates_ith(i));
+ }
+ 
+ uint32_t llama_get_sampled_candidates_count_ith(llama_context * ctx, int32_t i) {
++    // (tr decode loop) no backend samplers with the loop: the waited step has no sampled outputs, do not wait
++    if (ctx->decloop_view_active()) {
++        return 0;
++    }
+     ctx->synchronize();
+ 
+     return static_cast<uint32_t>(ctx->get_sampled_candidates_count(i));
+ }
+ 
+ uint32_t llama_get_sampled_logits_count_ith(llama_context * ctx, int32_t i) {
++    // (tr decode loop) no backend samplers with the loop: the waited step has no sampled outputs, do not wait
++    if (ctx->decloop_view_active()) {
++        return (uint32_t) llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
++    }
+     ctx->synchronize();
+ 
+     return static_cast<uint32_t>(ctx->get_sampled_logits_count(i));
+ }
+ 
+ uint32_t llama_get_sampled_probs_count_ith(llama_context * ctx, int32_t i) {
++    // (tr decode loop) no backend samplers with the loop: the waited step has no sampled outputs, do not wait
++    if (ctx->decloop_view_active()) {
++        return 0;
++    }
+     ctx->synchronize();
+ 
+     return static_cast<uint32_t>(ctx->get_sampled_probs_count(i));
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 6938fb103..bbd692409 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -58,6 +58,24 @@ struct llama_context {
+     //   - etc.
+     void sched_reserve();
+ 
++    //
++    // (tr decode loop) one-step-ahead greedy decode, LLAMA_DECLOOP=1 - see llama_decloop_* in llama.h
++    //
++    bool        decloop_available() const;
++    void        decloop_set(bool on);
++    int32_t     decloop_submit(llama_pos pos, llama_seq_id seq_id);
++    llama_token decloop_wait();
++    void        decloop_keep(llama_token token);
++    void        decloop_discard();
++    void        decloop_cancel();
++    void        decloop_go(llama_token token);
++    void        decloop_h_from(llama_context * src, int32_t dst_row0, int32_t src_row0, int32_t n_rows);
++    ggml_tensor * decloop_last_h() const { return dl.last_h; }
++    int32_t     decloop_n_pending() const;
++    // the logits row exposed by the last decloop_wait() (nullptr when none): read without synchronizing newer steps
++    float *     decloop_view(int32_t i);
++    bool        decloop_view_active() const { return dl.view_lane >= 0; }
++
+     void synchronize();
+ 
+     const llama_model   & get_model()   const;
+@@ -254,7 +272,7 @@ public:
+     llm_graph_result * get_gf_res_reserve() const;
+ 
+     // returns the result of ggml_backend_sched_graph_compute_async execution
+-    ggml_status graph_compute(ggml_cgraph * gf, bool batched);
++    ggml_status graph_compute(ggml_cgraph * gf, bool batched, ggml_backend_sched_t sc = nullptr, bool gated = false);
+ 
+     // reserve a graph with a dummy ubatch of the specified size
+     ggml_cgraph * graph_reserve(
+@@ -425,9 +443,89 @@ private:
+ 
+     bool has_evaluated_once = false;
+ 
++    // the scheduler of the last process_ubatch (main, or the decode loop's lane 1)
++    ggml_backend_sched_t cur_sched = nullptr;
++
+     // env: LLAMA_GRAPH_REUSE_DISABLE
+     bool graph_reuse_disable = false;
+ 
++    // (tr decode loop) state. A recorded step = a decode with one output row while decloop is on: its GPU argmax (and, for a
++    // queued step, its logits) are read back into the host slot of its lane, then the lane's event is recorded. Lane = the
++    // recurrent cell the step writes (ping-pong cells), lane 1 has its own scheduler + graph so neither lane's graph is ever
++    // rebuilt in the loop and each lane's input copies are only rewritten after that lane's previous step completed.
++    struct decloop_step {
++        int          lane;
++        bool         ahead;   // queued with llama_decloop_submit (input = previous GPU argmax), logits in the lane slot
++        llama_pos    pos;
++        llama_seq_id seq_id;
++        int32_t      out_idx; // batch index of the output row
++    };
++    struct decloop_state {
++        int  avail = -1; // -1 unknown
++        bool lane1_init = false;
++        ggml_backend_t           backend = nullptr; // the GPU backend that computes the logits
++        ggml_backend_sched_ptr   sched1;
++        llm_graph_result_ptr     res1;
++        bool                     res1_active = false;
++        ggml_backend_event_t     ev[2] = { nullptr, nullptr };       // after the step's logits read-back (the step is complete)
++        ggml_backend_event_t     ev_tok[2] = { nullptr, nullptr };   // after the step's token read-back (before its logits)
++        bool                     view_ready = false;
++        int64_t                  t_wait_us = 0;
++        // the h_nextn output tensor of the last decode (when the whole batch was one ubatch), for llama_decloop_h_from()
++        ggml_tensor *            last_h = nullptr;
++        struct {
++            llama_context * src = nullptr;
++            int32_t dst_row0 = 0, src_row0 = 0, n_rows = 0;
++        } hreq;
++        bool                     ev_used[2] = { false, false };
++        bool                     sched_safe[2] = { false, false }; // the last compute of lane i's scheduler was lane i's step
++        float *                  logits[2] = { nullptr, nullptr };
++        int32_t *                tok[2]    = { nullptr, nullptr };
++        size_t                   logits_bytes = 0;
++        // the argmax of each lane's last recorded step, copied (in queue order, right after the step) out of the compute buffer:
++        // the next step's CPU input copies may reuse that compute-buffer memory before its GPU token copy runs
++        ggml_context_ptr         tok_ctx;
++        ggml_backend_buffer_ptr  tok_buf;
++        ggml_tensor *            dev_tok[2] = { nullptr, nullptr };
++        int                      last_lane = -1;    // lane of the last recorded (not discarded) step
++        std::vector<decloop_step> pending;          // recorded, not yet waited
++        bool                     submitting = false;
++        llama_pos                sub_pos = -1;
++        llama_seq_id             sub_seq = -1;
++        bool                     pinned = false;
++        // view
++        int                      view_lane = -1;
++        bool                     view_ahead = false;
++        int32_t                  view_idx = -1;
++        int64_t                  n_mismatch = 0, n_discard = 0, n_submit = 0;
++        // mode 1: the token input is copied on the GPU from the previous argmax (needs the input layer on the GPU);
++        // mode 2 (gated): the step's GPU work is queued behind a gate, the token-dependent inputs + CPU splits run when the
++        // caller gives the token (llama_decloop_go), then the gate opens (models whose input layer stays on the CPU, e.g. the
++        // PLE n-gram hash of Qwen3.8-Flash-Next)
++        int                      mode = 0;
++        uint64_t (*gate_arm )(ggml_backend_t) = nullptr;
++        void     (*gate_open)(ggml_backend_t, uint64_t) = nullptr;
++        struct {
++            bool                     pending = false;
++            uint64_t                 v = 0;
++            ggml_backend_t           be = nullptr;
++            llama_memory_context_ptr mctx;
++            llama_ubatch             ubatch;
++            llm_graph_result *       res = nullptr;
++            ggml_backend_sched_t     sc  = nullptr;
++            llama_pos                pos = -1;
++            llama_seq_id             seq = -1;
++        } gated;
++    } dl;
++
++    static void decloop_gate_arm_cb(ggml_backend_t backend, void * user_data);
++
++    int  decloop_lane_of(const llama_ubatch & ubatch, llama_memory_context_i * mctx) const;
++    int  decloop_rec_lane(const llama_memory_context_i * mctx) const;
++    void decloop_init_lane1();
++    void decloop_record(const llm_graph_result * res, ggml_backend_sched_t sc, int lane);
++    void decloop_record_done(ggml_backend_sched_t sc, int lane);
++
+     // true after the prism.hadamard coverage check passes on a reserved graph
+     bool hadamard_verified = false;
+ 
+diff --git a/src/llama-cparams.h b/src/llama-cparams.h
+index f4eb181a7..51b39698a 100644
+--- a/src/llama-cparams.h
++++ b/src/llama-cparams.h
+@@ -54,6 +54,7 @@ struct llama_cparams {
+     bool kv_unified;
+     bool pipeline_parallel;
+     bool training;           // set by llama_opt_init()
++    bool decloop = false;    // (tr decode loop) one-output graphs also compute the GPU argmax of that row (llama_decloop_set)
+ 
+     size_t moe_cache_size;
+ 
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 67ba243ef..03f636935 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1394,6 +1394,7 @@ void llm_graph_result::reset() {
+     t_inp_tokens  = nullptr;
+     t_inp_embd    = nullptr;
+     t_logits      = nullptr;
++    t_argmax      = nullptr;
+     t_embd        = nullptr;
+     t_embd_pooled = nullptr;
+     t_h_nextn     = nullptr;
+@@ -1425,6 +1426,14 @@ void llm_graph_result::reset() {
+     gf = ggml_new_graph_custom(ctx_compute.get(), max_nodes, false);
+ }
+ 
++void llm_graph_result::set_inputs_token_dependent(const llama_ubatch * ubatch) {
++    for (auto & input : inputs) {
++        if (input->token_dependent()) {
++            input->set_input(ubatch);
++        }
++    }
++}
++
+ void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
+     for (auto & input : inputs) {
+         input->set_input(ubatch);
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index f66bedb32..dffa4f68c 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -115,6 +115,9 @@ public:
+ 
+     virtual void set_input(const llama_ubatch * ubatch) = 0;
+ 
++    // (tr decode loop) true if the input data depends on the token ids of the ubatch (re-set when a queued step learns its token)
++    virtual bool token_dependent() const { return false; }
++
+     // return true if the resulting input tensors using the provided graph parameters would be
+     //   the same as the previous input tensors that we have currently stored in the object
+     virtual bool can_reuse(const llm_graph_params & params) {
+@@ -136,6 +139,7 @@ public:
+     virtual ~llm_graph_input_embd() = default;
+ 
+     void set_input(const llama_ubatch * ubatch) override;
++    bool token_dependent() const override { return true; }
+ 
+     bool can_reuse(const llm_graph_params & params) override;
+ 
+@@ -158,6 +162,7 @@ public:
+     virtual ~llm_graph_input_embd_h() = default;
+ 
+     void set_input(const llama_ubatch * ubatch) override;
++    bool token_dependent() const override { return true; }
+ 
+     bool can_reuse(const llm_graph_params & params) override;
+ 
+@@ -901,6 +906,7 @@ struct llm_graph_params {
+             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
+             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
+             cparams.causal_attn             == other.cparams.causal_attn             &&
++            cparams.decloop                 == other.cparams.decloop                 &&
+             arch  == other.arch  &&
+             gtype == other.gtype &&
+             cvec  == other.cvec  &&
+@@ -923,6 +929,7 @@ public:
+ 
+     ggml_tensor * get_inp_tokens()  const { return t_inp_tokens; }
+     ggml_tensor * get_logits()      const { return t_logits; }
++    ggml_tensor * get_argmax()      const { return t_argmax; }
+     ggml_tensor * get_embd()        const { return t_embd; }
+     ggml_tensor * get_embd_pooled() const { return t_embd_pooled; }
+     ggml_tensor * get_h_nextn()     const { return t_h_nextn; }
+@@ -937,6 +944,7 @@ public:
+     void reset();
+ 
+     void set_inputs(const llama_ubatch * ubatch);
++    void set_inputs_token_dependent(const llama_ubatch * ubatch); // (tr decode loop)
+     void set_outputs(const llm_graph_params & params);
+ 
+     // try to update the existing graph result using the new graph parameters in order to reuse it
+@@ -962,6 +970,7 @@ public:
+     ggml_tensor * t_inp_tokens  = nullptr;
+     ggml_tensor * t_inp_embd    = nullptr; // [n_embd_inp, n_tokens]
+     ggml_tensor * t_logits      = nullptr;
++    ggml_tensor * t_argmax      = nullptr; // (tr decode loop) GPU argmax of the single output row
+     ggml_tensor * t_embd        = nullptr;
+     ggml_tensor * t_embd_pooled = nullptr;
+     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index b7dfadef4..c9ffb0787 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -1850,6 +1850,17 @@ bool llama_kv_cache::has_cell_ext() const {
+     return hparams.n_pos_per_embd() > 1 || hparams.ple_n_heads > 0;
+ }
+ 
++void llama_kv_cache::decloop_set_tok(llama_seq_id seq_id, llama_pos pos, llama_token tok) {
++    auto & cells = v_cells[seq_to_stream[seq_id]];
++    const auto & sp = cells.seq_pos_get(seq_id);
++    auto it = sp.lower_bound({ pos, 0 });
++    if (it != sp.end() && it->first == pos) {
++        auto ext = cells.ext_get(it->second);
++        ext.tok = tok;
++        cells.ext_set(it->second, ext);
++    }
++}
++
+ void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
+     const uint32_t n_tokens = ubatch.n_tokens;
+ 
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index 9bfb8f231..c672d3a67 100644
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -250,6 +250,9 @@ public:
+     // note: used by n-gram input embeddings
+     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
+ 
++    // (tr decode loop) set the token of the cell of seq_id at pos (a step queued before its token was known)
++    void decloop_set_tok(llama_seq_id seq_id, llama_pos pos, llama_token tok);
++
+ private:
+     const llama_model & model;
+     const llama_hparams & hparams;
+diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
+index 2c5a57680..57f2ecf13 100644
+--- a/src/llama-memory-hybrid-idx.cpp
++++ b/src/llama-memory-hybrid-idx.cpp
+@@ -182,6 +182,15 @@ llama_pos llama_memory_hybrid_idx::mem_idx_stale_pos(llama_seq_id seq_id, llama_
+     return p0;
+ }
+ 
++void llama_memory_hybrid_idx::decloop_restore(llama_seq_id seq_id, llama_pos pos) {
++    if (mem_idx) {
++        const llama_pos stale = mem_idx_stale_pos(seq_id, pos);
++        mem_idx->seq_rm(seq_id, pos, -1);
++        mem_idx_stale_set(seq_id, stale);
++    }
++    llama_memory_hybrid::decloop_restore(seq_id, pos);
++}
++
+ bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+     // same order as llama_memory_hybrid::seq_rm: the recurrent cache can refuse, so try it first
+     if (!get_mem_recr()->seq_rm(seq_id, p0, p1)) {
+diff --git a/src/llama-memory-hybrid-idx.h b/src/llama-memory-hybrid-idx.h
+index 0ac4265df..0377dbc8b 100644
+--- a/src/llama-memory-hybrid-idx.h
++++ b/src/llama-memory-hybrid-idx.h
+@@ -78,6 +78,9 @@ public:
+ 
+     llama_kv_cache * get_mem_idx() const;   // nullptr when the model carries no indexer
+ 
++    // (tr decode loop) also drop the discarded step from the indexer cache
++    void decloop_restore(llama_seq_id seq_id, llama_pos pos) override;
++
+     // The model's indexer pool size.
+     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
+ 
+diff --git a/src/llama-memory-hybrid.cpp b/src/llama-memory-hybrid.cpp
+index bbd4bee0b..49c7b4bf1 100644
+--- a/src/llama-memory-hybrid.cpp
++++ b/src/llama-memory-hybrid.cpp
+@@ -56,14 +56,47 @@ llama_memory_hybrid::llama_memory_hybrid(
+         type_r,
+         type_s,
+         offload,
+-        rs_size,
+-        n_seq_max,
++        rs_size   + llama_decloop_spare(),
++        n_seq_max + llama_decloop_spare(),
+         n_rs_seq,
+         filter_recr == nullptr ?
+             [&](int32_t il) { return hparams.is_recr(il); }
+             : filter_recr
+     )) {}
+ 
++// (tr decode loop) LLAMA_DECLOOP=1: the recurrent part gets one spare cell and one hidden sequence id (= n_seq_max) so a queued
++// decode step can write its new state into the spare cell while the cell it read stays pinned for a rollback (ping-pong cells)
++uint32_t llama_decloop_spare() {
++    static int v = -1;
++    if (v < 0) { const char * e = getenv("LLAMA_DECLOOP"); v = (e && atoi(e) != 0) ? 1 : 0; }
++    return (uint32_t) v;
++}
++
++bool llama_memory_hybrid::decloop_pin(llama_seq_id seq_id) {
++    if (!llama_decloop_spare()) {
++        return false;
++    }
++    const llama_seq_id h = (llama_seq_id) mem_recr->get_n_seq_max() - 1;
++    // seq_cp shares the cell: the next find_slot of seq_id moves it to an empty cell, reading the pinned one
++    mem_recr->seq_rm(h, 0, -1);
++    mem_recr->seq_cp(seq_id, h, -1, -1);
++    return true;
++}
++
++void llama_memory_hybrid::decloop_unpin() {
++    const llama_seq_id h = (llama_seq_id) mem_recr->get_n_seq_max() - 1;
++    mem_recr->seq_rm(h, 0, -1);
++}
++
++void llama_memory_hybrid::decloop_restore(llama_seq_id seq_id, llama_pos pos) {
++    const llama_seq_id h = (llama_seq_id) mem_recr->get_n_seq_max() - 1;
++    // the attention cells of the discarded step, then the recurrent state back to the pinned cell
++    mem_attn->seq_rm(seq_id, pos, -1);
++    mem_recr->seq_rm(seq_id, 0, -1);
++    mem_recr->seq_cp(h, seq_id, -1, -1);
++    mem_recr->seq_rm(h, 0, -1);
++}
++
+ llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
+     do {
+         balloc.split_reset();
+diff --git a/src/llama-memory-hybrid.h b/src/llama-memory-hybrid.h
+index 484eafb74..98ee75e80 100644
+--- a/src/llama-memory-hybrid.h
++++ b/src/llama-memory-hybrid.h
+@@ -16,6 +16,8 @@
+ // utilizes instances of llama_memory_recurrent and llama_kv_cache to
+ //   support models where each layer may be either attention-based or recurrent
+ 
++uint32_t llama_decloop_spare(); // 1 with LLAMA_DECLOOP=1
++
+ class llama_memory_hybrid : public llama_memory_i {
+ public:
+     llama_memory_hybrid(
+@@ -83,6 +85,11 @@ public:
+     llama_kv_cache * get_mem_attn() const;
+     llama_memory_recurrent * get_mem_recr() const;
+ 
++    // (tr decode loop) ping-pong recurrent cells, see llama_decloop_spare()
++    bool decloop_pin(llama_seq_id seq_id);   // before a queued step: keep the current recurrent cell of seq_id
++    void decloop_unpin();                    // the queued step is kept: release the pinned cell
++    virtual void decloop_restore(llama_seq_id seq_id, llama_pos pos); // the queued step at pos is discarded
++
+ private:
+     const llama_hparams & hparams;
+ 
+diff --git a/src/llama-memory-recurrent.cpp b/src/llama-memory-recurrent.cpp
+index 2893d819e..9905bc6eb 100644
+--- a/src/llama-memory-recurrent.cpp
++++ b/src/llama-memory-recurrent.cpp
+@@ -1,4 +1,5 @@
+ #include "llama-memory-recurrent.h"
++#include "llama-memory-hybrid.h" // llama_decloop_spare
+ 
+ #include "ggml-backend.h"
+ #include "llama-impl.h"
+@@ -699,7 +700,16 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
+         }
+ 
+         rs_z = -1;
+-        for (int i = min; i <= max; ++i) {
++        // (tr decode loop) a zeroed state is only read by cells without a source; a cell moved to a fresh cell (ping-pong)
++        // has one, so do not zero (and write) a whole state for nothing
++        bool need_z = true;
++        if (llama_decloop_spare()) {
++            need_z = false;
++            for (int i = min; i <= max; ++i) {
++                need_z = need_z || cells[i].src < 0;
++            }
++        }
++        for (int i = min; i <= max && need_z; ++i) {
+             if (refcounts[i] == 0) {
+                 rs_z = i;
+                 break;
+diff --git a/src/llama-memory-recurrent.h b/src/llama-memory-recurrent.h
+index 08489a4be..f93d66002 100644
+--- a/src/llama-memory-recurrent.h
++++ b/src/llama-memory-recurrent.h
+@@ -108,6 +108,8 @@ public:
+ 
+     std::vector<mem_cell> cells;
+ 
++    uint32_t get_n_seq_max() const { return n_seq_max; }
++
+     // per layer
+     std::vector<ggml_tensor *> r_l;
+     std::vector<ggml_tensor *> s_l;
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index b9d1c3769..89549943e 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -1712,6 +1712,17 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+     // there is very little benefit to offloading the input layer, so always keep it on the CPU
+     pimpl->dev_input = { cpu_dev, &pimpl->cpu_buft_list };
+ 
++    // (tr decode loop) LLAMA_DECLOOP=1: the token embeddings go to the output layer's GPU device, so the decode graph is one GPU
++    // split and the next token can be fed from the GPU. Not for models whose input layer carries a per-layer n-gram table (PLE):
++    // its row ids are hashed on the CPU from the token.
++    {
++        const char * e = getenv("LLAMA_DECLOOP");
++        if (e && atoi(e) == 1 && hparams.ple_n_heads == 0 && act_gpu_layers > n_layer_all) {
++            pimpl->dev_input = get_layer_buft_list(n_layer_all);
++            LLAMA_LOG_INFO("%s: LLAMA_DECLOOP: input layer on %s\n", __func__, ggml_backend_dev_name(pimpl->dev_input.dev));
++        }
++    }
++
+     // assign the repeating layers to the devices according to the splits
+     pimpl->dev_layer.resize(n_layer_all);
+     for (int il = 0; il < n_layer_all; ++il) {
+@@ -3373,6 +3384,40 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
+     // add backend sampling layers (if any)
+     llm->build_sampling();
+ 
++    // (tr decode loop) the GPU argmax of the single output row: read back as the predicted next token and copied on the GPU
++    // into the token input of the next queued step (llama_decloop_submit)
++    if (params.cparams.decloop && llm->res->t_logits && params.n_outputs == 1 && llm->res->t_logits->ne[1] == 1) {
++        ggml_context * c0 = llm->ctx0;
++        ggml_tensor  * lg = llm->res->t_logits;
++        const int64_t  nv = lg->ne[0];
++        // Metal's argmax runs one row on one threadgroup (~0.3 ms for a 248k vocabulary): split the row into R rows of C, take
++        // each row's argmax and max (max pool) in parallel, then the argmax of the R maxima, then the winner's local index:
++        // token = j*C + a[j] (exact in f32 below 2^24). Ties may resolve differently from the CPU sampler: the GPU token only
++        // predicts, the caller's sampler decides and a wrong prediction is discarded.
++        int64_t C = 0;
++        for (int64_t c : { 512, 1024, 256, 2048, 128 }) {
++            if (nv % c == 0 && nv / c >= 2 && nv / c < (1 << 24) / c) { C = c; break; }
++        }
++        ggml_tensor * am = nullptr;
++        if (C > 0 && ggml_is_contiguous(lg)) {
++            const int64_t R = nv / C;
++            ggml_tensor * x2  = ggml_reshape_2d(c0, lg, C, R);
++            ggml_tensor * a1  = ggml_argmax(c0, x2);                                    // [R] i32, local index per row
++            ggml_tensor * m1  = ggml_pool_1d(c0, ggml_reshape_2d(c0, lg, nv, 1), GGML_OP_POOL_MAX, (int) C, (int) C, 0); // [R]
++            ggml_tensor * j   = ggml_argmax(c0, ggml_reshape_2d(c0, m1, R, 1));        // [1] i32
++            ggml_tensor * loc = ggml_get_rows(c0, ggml_reshape_2d(c0, a1, 1, R), j);   // [1,1] i32
++            ggml_tensor * jf  = ggml_scale(c0, ggml_cast(c0, j, GGML_TYPE_F32), (float) C);
++            ggml_tensor * tf  = ggml_add(c0, jf, ggml_cast(c0, ggml_reshape_1d(c0, loc, 1), GGML_TYPE_F32));
++            am = ggml_cast(c0, tf, GGML_TYPE_I32);
++        } else {
++            am = ggml_argmax(c0, lg);
++        }
++        ggml_set_name(am, "decloop_argmax");
++        ggml_set_output(am);
++        ggml_build_forward_expand(llm->gf, am);
++        llm->res->t_argmax = am;
++    }
++
+     // if the gguf model was converted with --sentence-transformers-dense-modules
+     // there will be two additional dense projection layers
+     // dense linear projections are applied after pooling
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index bfccb5942..011e54dfb 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -1242,6 +1242,8 @@ public:
+                         const llama_kv_cache_context * mctx) : model(model), mctx(mctx) {}
+     virtual ~llm_graph_input_qwen4exp_ple() = default;
+ 
++    bool token_dependent() const override { return true; } // the n-gram rows hash the token ids
++
+     void set_input(const llama_ubatch * ubatch) override;
+ 
+     bool can_reuse(const llm_graph_params & params) override {
+-- 
+2.54.0 (Apple Git-157)
+
