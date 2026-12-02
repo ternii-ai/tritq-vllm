@@ -31,9 +31,9 @@ FILES="
 Qwen3.6-35B-A3B-TR2.25-G.gguf 16485874016 47ed879b4109e65d2a387e6547a316b4ea33c5487a1ef33ed18330f257099a1e
 "
 
-OT_REL=ollama-tr-0.40.19-r10
+OT_REL=ollama-tr-0.40.19-r10.1
 OT_URL=https://github.com/ternii-ai/tritq-vllm/releases/download/$OT_REL/ollama-tr-macos-arm64.tar.gz
-OT_SHA=4b5551ecc2bee5e3a97faec1d1f49f42061245bf666285583138a6d1d11fa2f8
+OT_SHA=ea9b8cb583aeb8d8ec806616c7060c91bb392acf2015c0f19f6a751d01b71569
 
 say() { printf '\033[1m%s\033[0m\n' "$*"; }
 die() { printf '\033[31mError: %s\033[0m\n' "$*" >&2; exit 1; }

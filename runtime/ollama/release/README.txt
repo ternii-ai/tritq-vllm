@@ -15,8 +15,8 @@ Quick start
   OLLAMA_HOST=127.0.0.1:11435 ./ollama-tr run qwen36-tr --think=false
 
 OLLAMA_TR_SPEC_TYPE=ngram-mod turns on n-gram drafting: code edits and answers that repeat the prompt get faster.
-The one-line installers (Mac 35B with TR_OLLAMA=1, 24 GB or more; linux/ollama-tr-spark.sh) download this, create the model
-and print the chat command.
+The one-line installers (Mac 35B and 180B with TR_OLLAMA=1, macOS 14+, 16 GB or more; linux/ollama-tr-spark.sh) download this,
+create the model and print the chat command.
 
 macOS: if the archive was downloaded with a web browser, remove the quarantine flag first:
   xattr -dr com.apple.quarantine ollama-tr-macos-arm64

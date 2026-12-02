@@ -44,7 +44,7 @@ they have not been run on a real 48 or 64 GB Mac, where less free memory is left
 To set it up by hand:
 
 1. Download `ollama-tr-macos-arm64.tar.gz` or `ollama-tr-linux-arm64.tar.gz` from the
-   [release](https://github.com/ternii-ai/tritq-vllm/releases/tag/ollama-tr-0.40.19-r10).
+   [release](https://github.com/ternii-ai/tritq-vllm/releases/tag/ollama-tr-0.40.19-r10.1).
 2. Put a Modelfile from `modelfiles/` next to the model files from Hugging Face. For the 180B on a Mac below 128 GB, or the 35B
    below 24 GB, start `ollama-tr serve` with the expert-cache environment (for the 180B also the predictor path) that `mac/qwen38-16gb.sh` or `mac/qwen36-35b.sh` sets
    (its `TR_OLLAMA` path); without it the model does not fit.
