@@ -63,8 +63,6 @@ OSV=$(sw_vers -productVersion); OSMAJ=${OSV%%.*}; OSMIN=$(echo "$OSV" | cut -d. 
 RAM_GB=$(( $(sysctl -n hw.memsize) / 1073741824 ))
 [ "$RAM_GB" -ge 16 ] || die "this model needs a Mac with at least 16 GB of memory (this Mac: $RAM_GB GB)."
 if [ -n "${TR_OLLAMA:-}" ]; then [ "$OSMAJ" -ge 14 ] || die "TR_OLLAMA=1 needs macOS 14 or later (this Mac: $OSV)."; fi
-# Ollama mode for the 180B has only been checked with the below-48 GB settings (16 GB MacBook Air): not offered on bigger Macs yet
-if [ -n "${TR_OLLAMA:-}" ] && [ "$RAM_GB" -ge 48 ]; then die "TR_OLLAMA=1 is offered for this model only on Macs with less than 48 GB so far (this Mac: $RAM_GB GB). Run the line without TR_OLLAMA=1."; fi
 mkdir -p "$DIR/model"
 NEED=0
 while read -r n s h; do

@@ -9,9 +9,9 @@ is Ollama v0.40.19 with four small patches, built on our llama.cpp-tr (r10). It 
 ## Install
 
 ```bash
-# Mac (Apple silicon, macOS 14 or later, 24 GB or more; tested on a 128 GB Mac): the 35B one-line installer in Ollama mode
+# Mac (Apple silicon, macOS 14 or later; tested on a 128 GB Mac and a 16 GB MacBook Air): the 35B one-line installer in Ollama mode
 curl -fsSL https://raw.githubusercontent.com/ternii-ai/tritq-vllm/main/mac/qwen36-35b.sh | TR_OLLAMA=1 bash
-# Mac, 180B (Apple silicon, macOS 14 or later, 16 GB to less than 48 GB; tested on a 16 GB MacBook Air): the 180B one-line installer in Ollama mode
+# Mac, 180B (Apple silicon, macOS 14 or later, 16 GB or more; tested on a 16 GB MacBook Air and a 128 GB Mac): the 180B one-line installer in Ollama mode
 curl -fsSL https://raw.githubusercontent.com/ternii-ai/tritq-vllm/main/mac/qwen38-16gb.sh | TR_OLLAMA=1 bash
 # DGX Spark (Linux arm64 + CUDA): TR_MODEL=35b, gk or 180b
 curl -fsSL https://raw.githubusercontent.com/ternii-ai/tritq-vllm/main/linux/ollama-tr-spark.sh | TR_MODEL=35b bash
@@ -27,19 +27,27 @@ Each one does the following:
 OLLAMA_HOST=127.0.0.1:11435 ~/qwen36-35b-tr/ollama-tr-macos-arm64/ollama-tr run olm-qwen3.6-35b-a3b-tr2.25-g --think=false
 ```
 
-Ollama mode is not offered yet for the 35B on Macs below 24 GB; use the llama-server installer there. The 180B Ollama mode was
-checked on a 16 GB MacBook Air: the whole model runs on the GPU (49/49 layers) with the experts read from the SSD behind a cache, as in
-the llama-server installer. On a 16 GB Mac it reads long prompts a little slower than the llama-server installer, and it uses
-about 1.4 GB of swap that the llama-server installer does not (Ollama loads the model without mmap). On Macs with 48 GB or more the
-180B installer refuses Ollama mode for now: those settings have not been checked under ollama-tr.
+On Macs below 24 GB (35B) and below 48 GB (180B), Ollama mode uses the same expert-cache settings as the llama-server installer: the whole model
+runs on the GPU with the experts read from the SSD behind a cache. Checked on a 16 GB MacBook Air:
+
+- **35B:** 41/41 layers on the GPU, the same answers as the llama-server installer (28/28), and decode level with it
+  (×1.00 over 4 paired runs). It uses more memory: Ollama loads the model without mmap, and it added up to about 0.5 GB of swap
+  in 3 of 4 runs, where the llama-server installer added none.
+- **180B:** 49/49 layers on the GPU. It reads long prompts a little slower than the llama-server installer, and it uses about
+  1.4 GB of swap that the llama-server installer does not.
+
+On a 128 GB Mac the 180B Ollama mode gave the same answers as the llama-server installer (28/28) and decoded about 2 % slower
+(the host speed-ups are not used under ollama-tr). The 48–63 GB and 64–127 GB settings were checked by running them on that
+128 GB Mac (same answers, decode within about 2 %);
+they have not been run on a real 48 or 64 GB Mac, where less free memory is left for the rest of the system.
 
 To set it up by hand:
 
 1. Download `ollama-tr-macos-arm64.tar.gz` or `ollama-tr-linux-arm64.tar.gz` from the
    [release](https://github.com/ternii-ai/tritq-vllm/releases/tag/ollama-tr-0.40.19-r10).
-2. Put a Modelfile from `modelfiles/` next to the model files from Hugging Face. For the 180B on a Mac below 128 GB, start
-   `ollama-tr serve` with the expert-cache and predictor environment that `mac/qwen38-16gb.sh` sets (its `TR_OLLAMA` path);
-   without it the model does not fit.
+2. Put a Modelfile from `modelfiles/` next to the model files from Hugging Face. For the 180B on a Mac below 128 GB, or the 35B
+   below 24 GB, start `ollama-tr serve` with the expert-cache environment (for the 180B also the predictor path) that `mac/qwen38-16gb.sh` or `mac/qwen36-35b.sh` sets
+   (its `TR_OLLAMA` path); without it the model does not fit.
 3. Run `OLLAMA_NO_CLOUD=1 ollama-tr serve`, then `ollama-tr create <name> -f <Modelfile>`.
 
 ## Beside a normal Ollama
@@ -84,7 +92,7 @@ To set it up by hand:
 
 ## Known limits
 
-- **Platforms:** built for macOS arm64 (macOS 14+) and Linux arm64. Tested on an M5 Max Mac (128 GB), a 16 GB MacBook Air (180B only) and a DGX Spark. No Windows or x86 build.
+- **Platforms:** built for macOS arm64 (macOS 14+) and Linux arm64. Tested on an M5 Max Mac (128 GB), a 16 GB MacBook Air and a DGX Spark. The 180B settings for 48–127 GB Macs ran only on the 128 GB Mac (see Install). No Windows or x86 build.
 - **Ollama's own library models are not the target.**
   - ollama-tr's llama.cpp (b11721 + the TR patches) is older than the one in Ollama v0.40.19 (b12734).
   - It also skips Ollama's in-memory fixes for older library files.
@@ -96,7 +104,8 @@ To set it up by hand:
   - Keep a normal Ollama for library models: ollama-tr runs beside it.
 - **Quantization label:** `ollama show` reports the TR name (e.g. TR2.25-G) only for models created with ollama-tr from files whose name
   contains it. Otherwise it shows "TR".
-- **Not used under ollama-tr:** the r10 decode loop and host speed-ups (`TR_FAST`). They have not been checked there.
+- **Not used under ollama-tr:** the r10 decode loop and host speed-ups (`TR_FAST`), which have not been checked there, and the r11
+  expert-cache read overlap (`LLAMA_MOE_SSD_OVERLAP`): ollama-tr is built on r10, so it ignores that setting.
 
 ## Build
 

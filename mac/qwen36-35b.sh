@@ -11,9 +11,9 @@
 # TR_NGRAM=0 (turn off n-gram drafting, which is on by default: it speeds up answers that repeat text from the prompt, such as code edits),
 # TR_MTP=0 (turn off MTP drafting and skip its 1-1.3 GB download; on by default: a small multi-token-prediction head drafts the next tokens),
 # TR_FAST=0 (24 GB and up: turn off the decode loop, on by default there; same answers either way, it only changes the timing).
-# TR_OLLAMA=1 (Macs with 24 GB or more and macOS 14 or later: serve the model with ollama-tr, an unofficial build of Ollama that runs the
+# TR_OLLAMA=1 (macOS 14 or later: serve the model with ollama-tr, an unofficial build of Ollama that runs the
 # TR models, instead of llama-server: the Ollama API on port 11435 (or TR_PORT), beside any normal Ollama install, which it does not touch;
-# same drafting settings; no web page is opened).
+# same drafting and expert-cache settings; no web page is opened).
 set -euo pipefail
 { # the whole script is one block, so a cut-off download of this file runs nothing
 
@@ -47,7 +47,6 @@ RAM_GB=$(( $(sysctl -n hw.memsize) / 1073741824 ))
 [ "$RAM_GB" -ge 16 ] || die "this model needs a Mac with at least 16 GB of memory (this Mac: $RAM_GB GB)."
 if [ -n "${TR_OLLAMA:-}" ]; then
   [ "$OSMAJ" -ge 14 ] || die "TR_OLLAMA=1 needs macOS 14 or later (this Mac: $OSV)."
-  [ "$RAM_GB" -ge 24 ] || die "TR_OLLAMA=1 is not available yet on Macs with less than 24 GB; run the line without TR_OLLAMA=1."
 fi
 # MTP drafting: Qwen's own multi-token-prediction layer with this model's embedding and output head, as a separate small file;
 # 24 GB and up: Q8_0, 2 draft tokens; below 24 GB: Q4_K (the Q8_0 file would push layers off the GPU), 1 draft token.
@@ -161,8 +160,9 @@ else
   say "Starting the model fully in memory ($RAM_GB GB Mac)."
 fi
 if [ -n "${TR_OLLAMA:-}" ]; then
-  # the decode loop (TR_FAST) is not used under ollama-tr: it has not been checked there
-  MOE=()
+  # the decode loop (TR_FAST, 24 GB and up) is not used under ollama-tr: it has not been checked there; below 24 GB the
+  # expert-cache settings above are kept (ollama-tr passes them on to its llama-server)
+  [ "$RAM_GB" -ge 24 ] && MOE=()
   MFT="FROM ./$MODEL.gguf"; [ -n "$MTP" ] && MFT="$MFT
 DRAFT ./$MTP
 PARAMETER draft_num_predict $MTP_N"
