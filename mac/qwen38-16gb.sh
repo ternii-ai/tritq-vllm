@@ -22,9 +22,9 @@ set -euo pipefail
 DIR=${TR_DIR:-$HOME/qwen38-tr}
 PORT=${TR_PORT:-8080}
 CTX=${TR_CTX:-32768}
-REL=llama.cpp-tr-b11721-r10
+REL=llama.cpp-tr-b11721-r11
 BIN_URL=https://github.com/ternii-ai/tritq-vllm/releases/download/$REL/llama.cpp-tr-macos-arm64.tar.gz
-BIN_SHA=40d1e4a451daa06d670e54977c5c80691df0bffcaf0b357c41c64316e3d03c2c
+BIN_SHA=7295afcde38c16e6467b25cdcbd155b6579db1d058d3602012231bdcccee689f
 HF=https://huggingface.co/Ternii/Qwen3.8-Flash-Next-TR2.31-G-GGUF/resolve/main
 MODEL=Qwen3.8-Flash-Next-TR2.31-G
 # name  size  sha256
@@ -176,6 +176,9 @@ else
     # read about 1.5x faster); for prompt batches of 64 to 1,023 tokens, the experts the predictor expects in the next layer are read
     # ahead the same way (same answers; measured on a 16 GB MacBook Air: 512-token prompts about 1.2x, 1,024-token prompts about 1.4x faster)
     XP=(LLAMA_MOE_SLRU=0.7 LLAMA_MOE_PF_ALL=1024 LLAMA_MOE_PF_PRED=64)
+    # and the experts a token needs are read without waiting for the read-ahead still in flight (same answers; measured on a 16 GB
+    # MacBook Air: decode +2.7 %, 4/4 paired runs)
+    XP+=(LLAMA_MOE_SSD_OVERLAP=1)
     # 16 GB plan (MiB): GPU memory = 3,059 model + cache + context + prefill buffers, kept within 10,987 (llama.cpp's own fit target)
     if   [ "$CTX" -le 4096 ];   then CACHE=6700
     elif [ "$CTX" -le 32768 ];  then CACHE=6600

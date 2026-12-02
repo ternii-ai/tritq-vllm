@@ -21,9 +21,9 @@ DIR=${TR_DIR:-$HOME/qwen36-35b-tr}
 PORT=${TR_PORT:-8080}
 CACHE=${TR_CACHE_MIB:-8400}
 CTX=${TR_CTX:-4096}
-REL=llama.cpp-tr-b11721-r10
+REL=llama.cpp-tr-b11721-r11
 BIN_URL=https://github.com/ternii-ai/tritq-vllm/releases/download/$REL/llama.cpp-tr-macos-arm64.tar.gz
-BIN_SHA=40d1e4a451daa06d670e54977c5c80691df0bffcaf0b357c41c64316e3d03c2c
+BIN_SHA=7295afcde38c16e6467b25cdcbd155b6579db1d058d3602012231bdcccee689f
 HF=https://huggingface.co/Ternii/Qwen3.6-35B-A3B-TR2.25-G-GGUF/resolve/main
 MODEL=Qwen3.6-35B-A3B-TR2.25-G
 # name  size  sha256

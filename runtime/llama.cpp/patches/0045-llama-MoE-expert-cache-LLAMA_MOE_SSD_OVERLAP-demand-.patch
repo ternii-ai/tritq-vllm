@@ -1,0 +1,114 @@
+From ce159f1512d22732f949a62449b4472de4b6e6c4 Mon Sep 17 00:00:00 2001
+From: Wai Chung <351198037+ternii-ai@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 17:53:52 +0000
+Subject: [PATCH 45/45] llama: MoE expert cache: LLAMA_MOE_SSD_OVERLAP - demand
+ misses read while the read-ahead is still in flight
+
+With the experts on the SSD (LLAMA_MOE_SSD=1), resolve() waited for the whole read-ahead of the layer (the predicted
+experts submitted when the previous layer was released) before it planned and read the demand misses. With
+LLAMA_MOE_SSD_OVERLAP=1 it plans and submits the demand misses first and then waits for both, so the reader pool has
+more reads in flight. Timing only: the plan sees the same cache state in the same order, so every cache decision is the
+same, and the GPU's "go" still comes after every read of the layer. If a demand fill would reuse a slot the pending
+read-ahead writes, it waits for the read-ahead first. Off by default; the stats file gets a line
+"# overlap resolves N clash M".
+---
+ src/llama-moe-cache.cpp | 39 +++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 37 insertions(+), 2 deletions(-)
+
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index f1666c79b..f605435cc 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -460,6 +460,12 @@ struct llama_moe_cache::impl {
+     std::vector<int32_t> pf_set;                    // experts prefetched for the next layer
+     int32_t pf_layer = -1;
+     bool pf_pending = false;
++    // LLAMA_MOE_SSD_OVERLAP=1: resolve() plans and submits the demand misses before waiting for the read-ahead still in flight,
++    // so both share the reader pool (more reads in flight). Timing only: plan() sees the same cache state, so every cache decision is
++    // the same; the GPU's "go" still comes after every read. A demand fill into a slot the pending read-ahead writes waits first.
++    bool ssd_overlap = false;
++    std::vector<int32_t> pf_slots;                  // slots written by the pending read-ahead
++    size_t ovl_n = 0, ovl_clash = 0;
+     struct pred_stats {
+         size_t n_layers = 0, actual = 0, overlap = 0, misses = 0, covered = 0;
+         size_t pf_reads = 0, pf_used = 0;
+@@ -515,6 +521,7 @@ struct llama_moe_cache::impl {
+         ssd       = moe_env_long("LLAMA_MOE_SSD", 0) != 0;
+         max_batch = moe_env_long("LLAMA_MOE_CACHE_MAX_BATCH", ssd ? 512 : 32);
+         ssd_chunk = std::min((size_t) moe_env_long("LLAMA_MOE_SSD_CHUNK", (long) ssd_chunk), (size_t) 1u << 20);
++        ssd_overlap = moe_env_long("LLAMA_MOE_SSD_OVERLAP", 0) != 0;
+         layer_miss_small.assign(model.layers.size(), 0);
+         packed.resize(model.layers.size());
+         for (size_t i = 0; i < backends.size(); ++i) {
+@@ -1163,6 +1170,9 @@ struct llama_moe_cache::impl {
+                 pred_k_, pred_mode, pst.n_layers, pst.actual, pst.overlap, pst.misses, pst.covered, pst.pf_reads, pst.pf_used, pst.pf_wait_ns/1e6);
+         }
+         fprintf(stats_fp, "\n# pf_guard %zu", pf_guard);
++        if (ssd_overlap) {
++            fprintf(stats_fp, "\n# overlap resolves %zu clash %zu", ovl_n, ovl_clash);
++        }
+         fprintf(stats_fp, "\n# pfbatch layers %zu reads %zu used %zu need %zu", pfb.n, pfb.reads, pfb.used, pfb.need);
+         fprintf(stats_fp, "\n# totals small hits %zu misses %zu bytes %zu | large hits %zu misses %zu bytes %zu\n",
+                 stats_small.hits, stats_small.misses, stats_small.bytes, stats_large.hits, stats_large.misses, stats_large.bytes);
+@@ -1381,6 +1391,7 @@ struct llama_moe_cache::impl {
+         const layer & l = layers[il];
+         group & g = groups[l.ig];
+         pf_set.clear();
++        pf_slots.clear();
+         pf_layer = il;
+         int32_t * slots = g.lru.slot_map[il];
+         std::vector<moe_cache_lru::fill> pfills;
+@@ -1402,6 +1413,7 @@ struct llama_moe_cache::impl {
+             slots[e] = s;
+             g.lru.touch(s);
+             pf_set.push_back(e);
++            pf_slots.push_back(s);
+             pfills.push_back({ e, s });
+         }
+         if (pfills.empty()) {
+@@ -1431,7 +1443,8 @@ struct llama_moe_cache::impl {
+         const layer & l = layers[il];
+         group & g = groups[l.ig];
+ 
+-        if (pf_pending) {
++        const bool overlap = ssd_overlap && ssd && pf_pending;
++        if (pf_pending && !overlap) {
+             const int64_t tw = moe_now_ns();
+             pool->wait();
+             pst.pf_wait_ns += moe_now_ns() - tw;
+@@ -1518,9 +1531,31 @@ struct llama_moe_cache::impl {
+                     bytes += expert_size;
+                 }
+             }
+-            pool->run(jobs);
++            if (overlap) {
++                // the read-ahead is still in flight: wait for it first only if a demand fill reuses one of its slots
++                bool clash = false;
++                for (const auto & fl : fills) {
++                    if (std::find(pf_slots.begin(), pf_slots.end(), fl.slot) != pf_slots.end()) {
++                        clash = true;
++                        break;
++                    }
++                }
++                if (clash) {
++                    pool->wait();
++                    ovl_clash++;
++                }
++                ovl_n++;
++                pool->run(jobs); // waits for every queued read: the demand misses and the rest of the read-ahead
++                pf_pending = false;
++            } else {
++                pool->run(jobs);
++            }
+             t_io = moe_now_ns() - t_io0;
+         }
++        if (pf_pending) {
++            pool->wait();
++            pf_pending = false;
++        }
+         for (size_t ip = 0; ip < l.experts.size() && !ssd; ++ip) {
+             const ggml_tensor * w    = l.experts[ip];
+             ggml_tensor       * bank = g.banks[ip];
+-- 
+2.54.0 (Apple Git-157)
+

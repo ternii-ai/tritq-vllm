@@ -50,14 +50,16 @@ patches.
 | `0042` common: MTP catch-up queued behind the verify | with `LLAMA_DECLOOP` set, the MTP drafter's catch-up takes its state rows from the target on the GPU, so it is queued before the target batch has finished; same rows, same drafts | with 0040 |
 | `0043` server: decode loop for greedy requests | with `LLAMA_DECLOOP` set, greedy requests on a one-slot server without drafting or with n-gram drafting only run on the loop; with an MTP draft model, the drafter's catch-up is queued before waiting for the target. Stops, wrong predictions and drafts discard the queued step, so the output and the memory left for the next request are those of the regular path | with 0040 |
 | `0044` common, ggml-metal: host bundle for the 180B in memory | three host-side switches, each timing only: `LLAMA_SAMPLER_FAST_GREEDY=1` (a sampler chain that can only return the first maximum takes it straight from the logits; not with `n_probs`, grammar or penalties), `GGML_METAL_SYNC_SPIN=1` (poll the last command buffer instead of sleeping, at most `GGML_METAL_SYNC_SPIN_US`, default 40,000 µs), `GGML_METAL_TRUST_SCHED=1` (reuse the pre-encoded command buffer of a scheduler-split graph without the whole-graph compare) | off; the 180B installer sets them at 128 GB and up |
+| `0045` llama: MoE expert cache, demand reads overlap the read-ahead | `LLAMA_MOE_SSD_OVERLAP=1`: the experts a token needs are read without waiting for the previous layer's read-ahead to finish; cache decisions unchanged | off; the 180B installer sets it below 48 GB |
 
 ## Ready-built binaries
 
-No build needed: the [`llama.cpp-tr-b11721-r10` release](https://github.com/ternii-ai/tritq-vllm/releases/tag/llama.cpp-tr-b11721-r10) has this series
-(0001-0044 on `ff5a233`) built for **macOS arm64** (Apple silicon, macOS 13.3+, Metal; CPU code for M1 / M2-M3 / M4+ picked at run time) and
+No build needed: the [`llama.cpp-tr-b11721-r11` release](https://github.com/ternii-ai/tritq-vllm/releases/tag/llama.cpp-tr-b11721-r11) has this series
+(0001-0045 on `ff5a233`) built for **macOS arm64** (Apple silicon, macOS 13.3+, Metal; CPU code for M1 / M2-M3 / M4+ picked at run time) and
 **Linux arm64** (glibc 2.39+, e.g. Ubuntu 24.04 / DGX OS; CPU code for armv8.0 ... armv9.2 + SME picked at run time, plus CUDA for the
 DGX Spark, sm_121, which needs the CUDA 13 runtime; without it the CPU is used). There is no x86-64 archive: build from source with `apply.sh`.
-Earlier releases: [r9](https://github.com/ternii-ai/tritq-vllm/releases/tag/llama.cpp-tr-b11721-r9) (0001-0027, macOS and Linux arm64),
+Earlier releases: [r10](https://github.com/ternii-ai/tritq-vllm/releases/tag/llama.cpp-tr-b11721-r10) (0001-0044, macOS and Linux arm64),
+[r9](https://github.com/ternii-ai/tritq-vllm/releases/tag/llama.cpp-tr-b11721-r9) (0001-0027, macOS and Linux arm64),
 [r8](https://github.com/ternii-ai/tritq-vllm/releases/tag/llama.cpp-tr-b11721-r8) (0001-0026, macOS and Linux arm64),
 [r7](https://github.com/ternii-ai/tritq-vllm/releases/tag/llama.cpp-tr-b11721-r7) (0001-0022, macOS and Linux arm64),
 [r6](https://github.com/ternii-ai/tritq-vllm/releases/tag/llama.cpp-tr-b11721-r6) (0001-0018, macOS and Linux arm64),
