@@ -4,13 +4,14 @@
 # with a TR model on a DGX Spark or another Linux arm64 machine with an NVIDIA GPU and the CUDA 13 driver:
 #   curl -fsSL https://raw.githubusercontent.com/ternii-ai/tritq-vllm/main/linux/ollama-tr-spark.sh | TR_MODEL=35b bash
 # TR_MODEL: 35b (Qwen3.6-35B-A3B TR2.25-G, 17.6 GB with its MTP head; default), gk (Qwen3.6-35B-A3B TR2.27-GK, 16.6 GB),
-#   180b (Qwen3.8-Flash-Next TR2.31-G, 92.5 GB with its MTP head; needs about 100 GB of memory: DGX Spark).
+#   180b (Qwen3.8-Flash-Next TR2.31-G, 92.5 GB on disk with its MTP head, a 78 GB download; needs about 100 GB of memory: DGX Spark).
 # Downloads ollama-tr and the model into ~/ollama-tr (or TR_DIR), checks every file's SHA-256, starts ollama-tr serve (the Ollama API on
 # port 11435, or TR_PORT, beside any normal Ollama install), creates the model and prints how to chat with it. Run the same line again to
 # restart; finished downloads are kept. Nothing is installed system-wide and nothing is sent anywhere (ollama-tr runs with
 # OLLAMA_NO_CLOUD=1 and keeps its own files in ~/.ollama-tr and this folder; a normal Ollama install is not touched).
 # Options: TR_DIR, TR_PORT, TR_CTX (context window; default 4096 for the 35B, 32768 for the 180B), TR_NGRAM=0 (no n-gram drafting),
-# TR_MTP=0 (no MTP drafting; skips the head's download), TR_NO_START=1 (download only).
+# TR_MTP=0 (no MTP drafting; skips the head's download), TR_NO_START=1 (download only), TR_PACKED=0 (180b: download the 90 GB of plain
+# GGUF files instead of the 75 GB packed download; the files end up the same either way).
 set -euo pipefail
 {
 DIR=${TR_DIR:-$HOME/ollama-tr}
@@ -45,6 +46,23 @@ Qwen3.8-Flash-Next-TR2.31-G-00008-of-00008.gguf 3791556448 84a0cdc9a06010aedacd2
 *) printf 'TR_MODEL must be 35b, gk or 180b\n' >&2; exit 1;;
 esac
 [ "${TR_MTP:-1}" = 0 ] && MTP=""
+# Smaller download (180b): the eight GGUF files are also published packed, losslessly (75 GB instead of 90 GB). A small tool, tr-expand
+# (checked by its SHA-256 like every other download), turns each packed file back into the same GGUF on this machine, checks the result
+# against the SHA-256 in the list above, and deletes the packed file. If any step fails, that file is downloaded as the plain GGUF
+# instead. Shard 2 first and shard 1 last: at most the finished model + 1.9 GB on disk while unpacking.
+PK_TOOL=tr-expand-linux-arm64
+PK_TOOL_SHA=44372e7ff415c9479f2f88a6348fbcacc2c90b0b71201d9fb688fb9653161f0a
+PACKED=""   # GGUF name  packed size  packed sha256  (the packed file is packed/<GGUF name>.trpack)
+[ "$WHICH" = 180b ] && [ "${TR_PACKED:-1}" != 0 ] && PACKED="
+Qwen3.8-Flash-Next-TR2.31-G-00002-of-00008.gguf 30000377288 376aeca85ca8bff16b73be9a54ffefe22c06faede086e9266fb3733bcc9082f8
+Qwen3.8-Flash-Next-TR2.31-G-00003-of-00008.gguf 8013213335 26e1f8457beccc82c0ef8b090c7ec4b289a945e273867b856865b4271c6911c1
+Qwen3.8-Flash-Next-TR2.31-G-00004-of-00008.gguf 8016338021 52768dfbf46b1b191ac90905db550456762b738a34638cb24f934269f9d39212
+Qwen3.8-Flash-Next-TR2.31-G-00005-of-00008.gguf 8012082102 4a1bab15303a83f81eff264e320b4d17e450e037c740f14d15a21756b3e4ccb9
+Qwen3.8-Flash-Next-TR2.31-G-00006-of-00008.gguf 7950833517 db99e21bf4e44d52143dccc08f542b659b6a4c8040aa3062aaebd3494b4a4402
+Qwen3.8-Flash-Next-TR2.31-G-00007-of-00008.gguf 7965125263 0af7c3d5f9a95af3b7dc4ebfc06c700654e51d711993f946d10ea127b9265bb9
+Qwen3.8-Flash-Next-TR2.31-G-00008-of-00008.gguf 3266179268 40e70c3404f3c3fe4bf1c75d8936fb1eb609d779e10304d5c5a5f3e2682606de
+Qwen3.8-Flash-Next-TR2.31-G-00001-of-00008.gguf 1858697200 5fe0e9d2dad240103232efa3e17041424b6e57cf9e52bede970394d40772696a
+"
 [ -n "$MTP" ] && FILES="$FILES$MTP_LINE
 "
 
@@ -58,10 +76,21 @@ for c in curl sha256sum tar; do command -v $c > /dev/null || die "$c is needed."
 MEM_GB=$(( $(awk '/MemTotal/ {print $2}' /proc/meminfo) / 1048576 ))
 [ "$WHICH" != 180b ] || [ "$MEM_GB" -ge 110 ] || die "the 180B needs a machine with about 128 GB of memory (this one: $MEM_GB GB)."
 mkdir -p "$DIR/model"
-NEED=0
+rm -f "$DIR"/model/*.tr-expand-tmp   # an unpack that was cut off starts again from the beginning
+fsize() { stat -c %s "$1" 2>/dev/null || echo 0; }
+in_packed() { [ -n "$PACKED" ] && echo "$PACKED" | awk -v n="$1" '$1 == n {f = 1} END {exit !f}'; }
+# disk space: the files still to fetch, in the order they are fetched (a packed file and its GGUF are both on disk while it is unpacked)
+NEED=0; RUN=0; PK_TODO=0
+use() { [ $(( RUN + $1 )) -gt "$NEED" ] && NEED=$(( RUN + $1 )); RUN=$(( RUN + $2 )); return 0; }
+while read -r n ps ph; do
+  [ -n "$n" ] || continue; [ -f "$DIR/model/$n.ok" ] && { rm -f "$DIR/model/$n.trpack.part"; continue; }
+  [ "$(fsize "$DIR/model/$n.part")" -gt 0 ] && continue   # a plain download of this file was started earlier: it is finished as plain
+  s=$(echo "$FILES" | awk -v n="$n" '$1 == n {print $2}'); use $(( ps - $(fsize "$DIR/model/$n.trpack.part") + s )) "$s"; PK_TODO=$(( PK_TODO + 1 ))
+done <<< "$PACKED"
 while read -r n s h; do
   [ -n "$n" ] || continue; [ -f "$DIR/model/$n.ok" ] && continue
-  have=$(stat -c %s "$DIR/model/$n.part" 2>/dev/null || echo 0); NEED=$(( NEED + s - have ))
+  in_packed "$n" && [ "$(fsize "$DIR/model/$n.part")" = 0 ] && continue
+  have=$(fsize "$DIR/model/$n.part"); use $(( s - have )) $(( s - have ))
 done <<< "$FILES"
 FREE=$(( $(df -k "$DIR" | awk 'NR==2 {print $4}') * 1024 ))
 [ "$FREE" -gt $(( NEED + 3000000000 )) ] || die "not enough free disk space: need about $(( (NEED + 3000000000) / 1000000000 )) GB in $DIR."
@@ -74,6 +103,39 @@ if [ ! -f "$DIR/$OT_REL.ok" ]; then
   sha_ok "$DIR/ollama-tr.tar.gz" "$OT_SHA" || die "ollama-tr download failed its checksum; run the line again."
   rm -rf "$DIR/ollama-tr-linux-arm64"; tar xzf "$DIR/ollama-tr.tar.gz" -C "$DIR"; rm -f "$DIR/ollama-tr.tar.gz"
   rm -f "$DIR"/ollama-tr-*.ok; touch "$DIR/$OT_REL.ok"
+fi
+
+# ---- tr-expand (only for the packed download) ----
+PKT=""
+if [ "$PK_TODO" -gt 0 ]; then
+  t="$DIR/tr-expand"
+  { [ -f "$t" ] && sha_ok "$t" "$PK_TOOL_SHA"; } || curl -fsL --retry 3 --retry-delay 5 -o "$t" "$HF/packed/$PK_TOOL?download=true" || true
+  if [ -f "$t" ] && sha_ok "$t" "$PK_TOOL_SHA" && chmod +x "$t" && "$t" --selftest > /dev/null 2>&1; then PKT=$t
+  else rm -f "$t"; say "Note: the packed download is not available; downloading the plain model files (about 90 GB) instead."; fi
+fi
+
+# ---- model, packed (shards that are fetched as plain GGUFs follow below) ----
+if [ -n "$PKT" ]; then
+  while read -r n ps ph; do
+    [ -n "$n" ] || continue; f="$DIR/model/$n"; p="$f.trpack.part"
+    [ -f "$f.ok" ] && [ -f "$f" ] && continue
+    [ "$(fsize "$f.part")" -gt 0 ] && continue
+    read -r s h <<< "$(echo "$FILES" | awk -v n="$n" '$1 == n {print $2, $3}')"
+    say "Downloading model file $n, packed ($(( (ps + 500000000) / 1000000000 )) GB; $(( (s + 500000000) / 1000000000 )) GB unpacked)..."
+    [ "$(fsize "$p")" -gt "$ps" ] && rm -f "$p"
+    while [ "$(fsize "$p")" != "$ps" ]; do
+      rc=0; curl -fL --retry 10 --retry-delay 10 -C - -o "$p" "$HF/packed/$n.trpack?download=true" || rc=$?
+      [ "$rc" = 0 ] && break
+      [ "$rc" = 22 ] && break   # the server answered with an error (e.g. not found): use the plain file instead
+      say "Download interrupted; retrying in 20 s (Ctrl-C to stop; running the line again resumes)."; sleep 20
+    done
+    # tr-expand writes $f only after the unpacked bytes match the SHA-256 above
+    if [ "$(fsize "$p")" = "$ps" ] && printf 'Unpacking and checking %s...\n' "$n" && "$PKT" "$p" "$f" --size "$s" --sha256 "$h" --in-size "$ps" --in-sha256 "$ph" > /dev/null; then
+      rm -f "$p"; touch "$f.ok"
+    else
+      rm -f "$p"; say "That did not work; downloading $n as the plain GGUF instead."
+    fi
+  done <<< "$PACKED"
 fi
 
 # ---- model ----

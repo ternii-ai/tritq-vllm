@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 # One-line setup for Qwen3.8-Flash-Next (TR Quantisation) on an Apple silicon Mac with 16 GB or more:
 #   curl -fsSL https://raw.githubusercontent.com/ternii-ai/tritq-vllm/main/mac/qwen38-16gb.sh | bash
-# Downloads the ready-built llama.cpp-tr and the model (about 90 GB) into ~/qwen38-tr, checks every file's SHA-256,
+# Downloads the ready-built llama.cpp-tr and the model (about 75 GB, 90 GB once unpacked) into ~/qwen38-tr, checks every file's SHA-256,
 # then starts a local chat server and opens it in your browser. Run the same line again to restart; finished downloads are kept,
 # interrupted ones resume. Nothing is installed system-wide and nothing is sent anywhere: the model runs on this Mac only.
 # How it runs depends on this Mac's memory: below 48 GB the experts stay on the SSD behind a cache of about 6,600 MiB (smaller for
@@ -14,6 +14,7 @@
 # TR_NGRAM=0 (turn off n-gram drafting, which is on by default: it speeds up answers that repeat text from the prompt, such as code edits),
 # TR_MTP=0 (128 GB Macs only: turn off MTP drafting and skip its 2.7 GB download; on by default there: a small multi-token-prediction head
 # drafts the next token), TR_FAST=0 (128 GB Macs only: turn off the host speed-ups, on by default there; same answers either way).
+# TR_PACKED=0 (download the 90 GB of plain GGUF files instead of the 75 GB packed download; the files end up the same either way).
 # TR_OLLAMA=1 (serve the model with ollama-tr, an unofficial build of Ollama that runs the TR models, instead of llama-server: the Ollama
 # API on port 11435 (or TR_PORT), beside any normal Ollama install; same drafting and expert-cache settings; no web page is opened).
 set -euo pipefail
@@ -48,6 +49,25 @@ if [ "$(( $(sysctl -n hw.memsize) / 1073741824 ))" -ge 128 ] && [ -z "${TR_CACHE
 "
 fi
 
+# Smaller download: the eight GGUF files are also published packed, losslessly (75 GB instead of 90 GB). A small tool, tr-expand
+# (checked by its SHA-256 like every other download), turns each packed file back into the same GGUF on this Mac, checks the result
+# against the SHA-256 in the list above, and deletes the packed file. If any step fails, that file is downloaded as the plain GGUF
+# instead. Shard 2 first and shard 1 last: at most the finished model + 1.9 GB on disk while unpacking.
+PK_TOOL=tr-expand-macos-arm64
+PK_TOOL_SHA=bea628183c8f3afb80e1264dd2b884d6414213b3dc154e6822bf0a6162e705af
+# GGUF name  packed size  packed sha256  (the packed file is packed/<GGUF name>.trpack)
+PACKED="
+Qwen3.8-Flash-Next-TR2.31-G-00002-of-00008.gguf 30000377288 376aeca85ca8bff16b73be9a54ffefe22c06faede086e9266fb3733bcc9082f8
+Qwen3.8-Flash-Next-TR2.31-G-00003-of-00008.gguf 8013213335 26e1f8457beccc82c0ef8b090c7ec4b289a945e273867b856865b4271c6911c1
+Qwen3.8-Flash-Next-TR2.31-G-00004-of-00008.gguf 8016338021 52768dfbf46b1b191ac90905db550456762b738a34638cb24f934269f9d39212
+Qwen3.8-Flash-Next-TR2.31-G-00005-of-00008.gguf 8012082102 4a1bab15303a83f81eff264e320b4d17e450e037c740f14d15a21756b3e4ccb9
+Qwen3.8-Flash-Next-TR2.31-G-00006-of-00008.gguf 7950833517 db99e21bf4e44d52143dccc08f542b659b6a4c8040aa3062aaebd3494b4a4402
+Qwen3.8-Flash-Next-TR2.31-G-00007-of-00008.gguf 7965125263 0af7c3d5f9a95af3b7dc4ebfc06c700654e51d711993f946d10ea127b9265bb9
+Qwen3.8-Flash-Next-TR2.31-G-00008-of-00008.gguf 3266179268 40e70c3404f3c3fe4bf1c75d8936fb1eb609d779e10304d5c5a5f3e2682606de
+Qwen3.8-Flash-Next-TR2.31-G-00001-of-00008.gguf 1858697200 5fe0e9d2dad240103232efa3e17041424b6e57cf9e52bede970394d40772696a
+"
+[ "${TR_PACKED:-1}" = 0 ] && PACKED=""
+
 OT_REL=ollama-tr-0.40.19-r10.1
 OT_URL=https://github.com/ternii-ai/tritq-vllm/releases/download/$OT_REL/ollama-tr-macos-arm64.tar.gz
 OT_SHA=ea9b8cb583aeb8d8ec806616c7060c91bb392acf2015c0f19f6a751d01b71569
@@ -64,11 +84,22 @@ RAM_GB=$(( $(sysctl -n hw.memsize) / 1073741824 ))
 [ "$RAM_GB" -ge 16 ] || die "this model needs a Mac with at least 16 GB of memory (this Mac: $RAM_GB GB)."
 if [ -n "${TR_OLLAMA:-}" ]; then [ "$OSMAJ" -ge 14 ] || die "TR_OLLAMA=1 needs macOS 14 or later (this Mac: $OSV)."; fi
 mkdir -p "$DIR/model"
-NEED=0
+rm -f "$DIR"/model/*.tr-expand-tmp   # an unpack that was cut off starts again from the beginning
+fsize() { stat -f %z "$1" 2>/dev/null || echo 0; }
+in_packed() { [ -n "$PACKED" ] && echo "$PACKED" | awk -v n="$1" '$1 == n {f = 1} END {exit !f}'; }
+# disk space: the files still to fetch, in the order they are fetched (a packed file and its GGUF are both on disk while it is unpacked)
+NEED=0; RUN=0; PK_TODO=0
+use() { [ $(( RUN + $1 )) -gt "$NEED" ] && NEED=$(( RUN + $1 )); RUN=$(( RUN + $2 )); return 0; }
+while read -r n ps ph; do
+  [ -n "$n" ] || continue; [ -f "$DIR/model/$n.ok" ] && { rm -f "$DIR/model/$n.trpack.part"; continue; }
+  [ "$(fsize "$DIR/model/$n.part")" -gt 0 ] && continue   # a plain download of this file was started earlier: it is finished as plain
+  s=$(echo "$FILES" | awk -v n="$n" '$1 == n {print $2}'); use $(( ps - $(fsize "$DIR/model/$n.trpack.part") + s )) "$s"; PK_TODO=$(( PK_TODO + 1 ))
+done <<< "$PACKED"
 while read -r n s h; do
   [ -n "$n" ] || continue
   [ -f "$DIR/model/$n.ok" ] && continue
-  have=$(stat -f %z "$DIR/model/$n.part" 2>/dev/null || echo 0); NEED=$(( NEED + s - have ))
+  in_packed "$n" && [ "$(fsize "$DIR/model/$n.part")" = 0 ] && continue
+  have=$(fsize "$DIR/model/$n.part"); use $(( s - have )) $(( s - have ))
 done <<< "$FILES"
 FREE=$(( $(df -k "$DIR" | awk 'NR==2 {print $4}') * 1024 ))
 [ "$FREE" -gt $(( NEED + 2000000000 )) ] || die "not enough free disk space: need about $(( (NEED + 2000000000) / 1000000000 )) GB in $DIR, have $(( FREE / 1000000000 )) GB."
@@ -93,6 +124,39 @@ if [ -z "${TR_OLLAMA:-}" ] && [ ! -f "$DIR/$REL.ok" ]; then
   rm -rf "$DIR/llama.cpp-tr-macos-arm64"; tar xzf "$DIR/llama.cpp-tr.tar.gz" -C "$DIR"; rm -f "$DIR/llama.cpp-tr.tar.gz"
   xattr -dr com.apple.quarantine "$DIR/llama.cpp-tr-macos-arm64" 2>/dev/null || true
   rm -f "$DIR"/llama.cpp-tr-*.ok; touch "$DIR/$REL.ok"
+fi
+
+# ---- tr-expand (only for the packed download) ----
+PKT=""
+if [ "$PK_TODO" -gt 0 ]; then
+  t="$DIR/tr-expand"
+  { [ -f "$t" ] && sha_ok "$t" "$PK_TOOL_SHA"; } || curl -fsL --retry 3 --retry-delay 5 -o "$t" "$HF/packed/$PK_TOOL?download=true" || true
+  if [ -f "$t" ] && sha_ok "$t" "$PK_TOOL_SHA" && chmod +x "$t" && "$t" --selftest > /dev/null 2>&1; then PKT=$t
+  else rm -f "$t"; say "Note: the packed download is not available; downloading the plain model files (about 90 GB) instead."; fi
+fi
+
+# ---- model, packed (shards that are fetched as plain GGUFs follow below) ----
+if [ -n "$PKT" ]; then
+  while read -r n ps ph; do
+    [ -n "$n" ] || continue; f="$DIR/model/$n"; p="$f.trpack.part"
+    [ -f "$f.ok" ] && [ -f "$f" ] && continue
+    [ "$(fsize "$f.part")" -gt 0 ] && continue
+    read -r s h <<< "$(echo "$FILES" | awk -v n="$n" '$1 == n {print $2, $3}')"
+    say "Downloading model file $n, packed ($(( (ps + 500000000) / 1000000000 )) GB; $(( (s + 500000000) / 1000000000 )) GB unpacked)..."
+    [ "$(fsize "$p")" -gt "$ps" ] && rm -f "$p"
+    while [ "$(fsize "$p")" != "$ps" ]; do
+      rc=0; curl -fL --retry 10 --retry-delay 10 -C - -o "$p" "$HF/packed/$n.trpack?download=true" || rc=$?
+      [ "$rc" = 0 ] && break
+      [ "$rc" = 22 ] && break   # the server answered with an error (e.g. not found): use the plain file instead
+      say "Download interrupted; retrying in 20 s (Ctrl-C to stop; running the line again resumes)."; sleep 20
+    done
+    # tr-expand writes $f only after the unpacked bytes match the SHA-256 above
+    if [ "$(fsize "$p")" = "$ps" ] && printf 'Unpacking and checking %s...\n' "$n" && "$PKT" "$p" "$f" --size "$s" --sha256 "$h" --in-size "$ps" --in-sha256 "$ph" > /dev/null; then
+      rm -f "$p"; touch "$f.ok"
+    else
+      rm -f "$p"; say "That did not work; downloading $n as the plain GGUF instead."
+    fi
+  done <<< "$PACKED"
 fi
 
 # ---- model ----
