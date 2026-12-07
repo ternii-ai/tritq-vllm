@@ -6,6 +6,12 @@ config.json quantization_config = {"quant_method": "trit", "nlev": 27, "ngram": 
   [, "expert_trits": {"<layer>": {"w13": "<512 chars '3'/'2'>", "w2": "..."}}]}.
   expert_trits = hot/cold routed experts: per layer and part, the level of each expert; such layers use TritMoEHCMethod (one
   packed weight set per level, checkpoint names experts.<e>.<proj>.tq_* for 3 trits and .tqc_* for 2 trits). Absent -> unchanged.
+  [, "modules": {"<module key>": N or [N per output partition]}]  (Qwen4-35B-A3B): per-module levels instead of one nlev for every
+  module. Module key = "lm_head" or "layers.<L>.<vLLM module>" (linear_attn.in_proj_qkvz, linear_attn.out_proj, self_attn.qkv_proj,
+  self_attn.o_proj, mlp.shared_expert.gate_up_proj, mlp.shared_expert.down_proj, mlp.experts.w13, mlp.experts.w2, ple.kv_proj).
+  A list gives one level per vLLM output partition of a fused module (e.g. self_attn.qkv_proj [q, k, v, indexer q|k]); tq_key /
+  tq_lo span all columns, tq_hi only the 27-level partitions' columns. With "modules", a module without a key stays unquantized.
+  "ngram" may carry "row_dim" (default 160 = Qwen3.8-Flash-Next; Qwen4-35B-A3B rows are 128 wide, see rows.py).
   Quantized (TQ27_128 / TQ9_128, fmt.py; Triton kernels kern.py): the vLLM modules matching QUANT_RE below + lm_head. Everything else
   (routers, in_proj_ba, hyper-connections, token embedding, MTP head, vision) stays unquantized.
   PLE n-gram table: rows.py rows in ONE raw file next to the checkpoint, np.memmap'ed (page cache, evictable, never resident as a tensor).
@@ -92,16 +98,21 @@ _IN_DRAFT = [False]                                                  # set only 
 _DRAFT_CALLS = [0]
 
 
-def _tq_linear_op(x: torch.Tensor, key: torch.Tensor, lo: torch.Tensor, hi: torch.Tensor, nlev: int) -> torch.Tensor:
+def _tq_linear_op(x: torch.Tensor, key: torch.Tensor, lo: torch.Tensor, hi: torch.Tensor, nlev: int, segs: list[int]) -> torch.Tensor:
+    """segs: [] = one container nlev; else flat (col0, ncol, nlev, hcol0) * n for a fused module with per-part levels (kern / glue
+    segment path; the v2 tiles are used for single-container modules only)."""
+    lin = glue.tq_linear_rk if _L2 else kern.tq_linear              # TQ_L2: split-K reduced inside the kernel (bit-identical)
+    if segs:
+        sg = [tuple(segs[i: i + 4]) for i in range(0, len(segs), 4)]
+        return lin(x, key, lo, hi if any(t[2] == 27 for t in sg) else None, 0, segs=sg)
     if _K_DEC and _L2:
         use, t = _k_tile(key.shape[0] * 128, key.shape[1], x.shape[0])
         if use:
             return tk2.tq_linear2(x, key, lo, hi if nlev == 27 else None, nlev, bn=t[0], warps=t[1], stages=t[2], dec=1, pdl=_K_PDL)
-    lin = glue.tq_linear_rk if _L2 else kern.tq_linear              # TQ_L2: split-K reduced inside the kernel (bit-identical)
     return lin(x, key, lo, hi if nlev == 27 else None, nlev)
 
 
-def _tq_linear_fake(x, key, lo, hi, nlev):
+def _tq_linear_fake(x, key, lo, hi, nlev, segs):
     return torch.empty(x.shape[0], key.shape[1], dtype=x.dtype, device=x.device)
 
 
@@ -186,16 +197,27 @@ def _quantized(prefix: str) -> bool:
     return prefix.endswith("lm_head") or QUANT_RE.search(prefix) is not None
 
 
+def _module_key(prefix: str):
+    """vLLM module prefix -> the "modules" key: "lm_head" or "layers.<L>.<module>" (None for the MTP head / vision tower)."""
+    if "mtp" in prefix or "visual" in prefix:
+        return None
+    if prefix.endswith("lm_head"):
+        return "lm_head"
+    m = re.search(r"layers\.(\d+)\.(.+)$", prefix)
+    return f"layers.{m.group(1)}.{m.group(2)}" if m else None
+
+
 @register_quantization_config("trit")
 class TritConfig(QuantizationConfig):
-    def __init__(self, nlev: int, ngram: dict | None, expert_trits: dict | None = None):
+    def __init__(self, nlev: int, ngram: dict | None, expert_trits: dict | None = None, modules: dict | None = None):
         super().__init__()
-        self.nlev, self.ngram, self.expert_trits = nlev, ngram, expert_trits
+        self.nlev, self.ngram, self.expert_trits, self.modules = nlev, ngram, expert_trits, modules
         self.n_quant = 0
+        self.seen = set()
         self._fp8 = None
 
     def __repr__(self):
-        return f"TritConfig(nlev={self.nlev}, ngram={self.ngram})"
+        return f"TritConfig(nlev={self.nlev}, ngram={self.ngram}, modules={None if self.modules is None else len(self.modules)})"
 
     @classmethod
     def get_name(cls):
@@ -215,11 +237,26 @@ class TritConfig(QuantizationConfig):
 
     @classmethod
     def from_config(cls, config):
-        return cls(int(config["nlev"]), config.get("ngram"), config.get("expert_trits"))
+        return cls(int(config["nlev"]), config.get("ngram"), config.get("expert_trits"), config.get("modules"))
+
+    def _levels(self, prefix, part=None):
+        """level(s) of a quantized module: per-module from "modules" (None = not quantized) or the one nlev"""
+        if self.modules is None:
+            return self.nlev if _quantized(prefix) else None
+        k = _module_key(prefix)
+        if k is None:
+            return None
+        if part is not None:
+            k = f"{k}.{part}"
+        if k in self.modules:
+            self.seen.add(k)
+            return self.modules[k]
+        if _quantized(prefix):
+            logger.warning("trit: %s matches the quantized set but has no level in 'modules' -> unquantized", k)
+        return None
 
     def get_quant_method(self, layer, prefix):
         from vllm.model_executor.layers.fused_moe import RoutedExperts
-        q = _quantized(prefix)
         # TQ_MTP_FP8=1: the MTP draft head's linears and routed experts quantised ONLINE to FP8 per tensor by
         # vLLM 0.32's online methods (bf16 checkpoint weights -> e4m3 at load, dynamic activation scales). Drafts only: verification uses the trit target.
         # Excluded: the MTP head's lm_head (trit already), its routers / shared_expert_gate (tiny), hyper-connections (not LinearBase here).
@@ -230,19 +267,23 @@ class TritConfig(QuantizationConfig):
             logger.info("trit: MTP FP8 per-tensor (online) %s", prefix)
             return Fp8PerTensorOnlineMoEMethod(moe=layer.moe_config) if isinstance(layer, RoutedExperts) else Fp8PerTensorOnlineLinearMethod()
         if isinstance(layer, RoutedExperts):
-            if q:
+            n13, n2 = self._levels(prefix, "w13"), self._levels(prefix, "w2")
+            if (n13 is None) != (n2 is None):
+                raise ValueError(f"trit: {prefix} has a level for only one of w13 / w2")
+            if n13 is not None:
                 self.n_quant += 1
                 m = re.search(r"layers\.(\d+)\.mlp\.experts$", prefix)
                 if self.expert_trits and m and m.group(1) in self.expert_trits:
                     return TritMoEHCMethod(self.expert_trits[m.group(1)], layer.moe_config)
-                return TritMoEMethod(self.nlev, self.nlev, layer.moe_config)
+                return TritMoEMethod(int(n13), int(n2), layer.moe_config)
             logger.info("trit: unquantized experts %s", prefix)
             from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import UnquantizedFusedMoEMethod
             return UnquantizedFusedMoEMethod(layer.moe_config)
         if isinstance(layer, ParallelLMHead) or isinstance(layer, LinearBase):
-            if q:
+            lv = self._levels(prefix)
+            if lv is not None:
                 self.n_quant += 1
-                return TritLinearMethod(self.nlev)
+                return TritLinearMethod(lv)
             if isinstance(layer, ParallelLMHead):
                 from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
                 return UnquantizedEmbeddingMethod()
@@ -253,8 +294,13 @@ class TritConfig(QuantizationConfig):
 
 
 class TritLinearMethod(LinearMethodBase):
+    """nlev: one level for the whole module, or a list with one level per vLLM output partition (fused modules with per-part
+    levels: tq_key / tq_lo span all columns, tq_hi only the 27-level partitions' columns; the kernels take column segments)."""
     def __init__(self, nlev):
-        self.nlev = nlev
+        self.levels = [int(v) for v in nlev] if isinstance(nlev, list) else None
+        self.nlev = max(self.levels) if self.levels is not None else int(nlev)
+        if self.levels is not None and len(set(self.levels)) == 1:
+            self.levels = None
 
     def create_weights(self, layer, input_size_per_partition, output_partition_sizes, input_size, output_size, params_dtype,
                        **extra_weight_attrs):
@@ -264,15 +310,54 @@ class TritLinearMethod(LinearMethodBase):
         lo = Parameter(torch.empty(ng, NW, NO, dtype=torch.int16), requires_grad=False)
         set_weight_attrs(key, {"output_dim": 1, "weight_loader": wl}); set_weight_attrs(lo, {"output_dim": 2, "weight_loader": wl})
         layer.register_parameter("tq_key", key); layer.register_parameter("tq_lo", lo)
-        if self.nlev == 27:
-            hi = Parameter(torch.empty(ng, NW, NO, dtype=torch.uint8), requires_grad=False)
-            set_weight_attrs(hi, {"output_dim": 2, "weight_loader": wl}); layer.register_parameter("tq_hi", hi)
+        layer.tq_segs = []
+        if self.levels is None:
+            if self.nlev == 27:
+                hi = Parameter(torch.empty(ng, NW, NO, dtype=torch.uint8), requires_grad=False)
+                set_weight_attrs(hi, {"output_dim": 2, "weight_loader": wl}); layer.register_parameter("tq_hi", hi)
+        else:
+            sizes = list(output_partition_sizes); levels = self.levels
+            if len(levels) == len(sizes) + 1:
+                # Qwen4Exp QSA layers build a q/k/v QKVParallelLinear first and then replace it by the merged q/k/v/indexer module
+                # (Qwen4ExpQSAQKVIndexerLinear) under the same prefix; the first one is never loaded, so it takes the q/k/v levels.
+                levels = levels[:len(sizes)]
+            assert len(sizes) == len(levels), f"trit: {len(levels)} levels for {len(sizes)} output partitions {sizes} ({type(layer).__name__})"
+            self.levels = levels
+            offs = [sum(sizes[:i]) for i in range(len(sizes))]
+            hoff, h = [], 0
+            for sz, lv in zip(sizes, self.levels):
+                hoff.append(h); h += sz if lv == 27 else 0
+            segs = []                                                        # merge adjacent partitions of equal level
+            for o, sz, lv, ho in zip(offs, sizes, self.levels, hoff):
+                if segs and segs[-1][2] == lv: segs[-1][1] += sz
+                else: segs.append([o, sz, lv, ho])
+            layer.tq_segs = [v for t in segs for v in t]
+            if h:
+                hi = Parameter(torch.empty(ng, NW, h, dtype=torch.uint8), requires_grad=False)
+                set_weight_attrs(hi, {"weight_loader": self._hi_loader(layer, sizes, hoff, self.levels)})
+                layer.register_parameter("tq_hi", hi)
         layer.tq_nlev = self.nlev
 
+    @staticmethod
+    def _hi_loader(layer, sizes, hoff, levels):
+        """tq_hi holds only the 27-level partitions: place a shard (int / 'q','k','v' / tuple of partitions) at its offset in hi"""
+        def load(param, loaded_weight, shard_id=None):
+            if isinstance(shard_id, str): idx = ["q", "k", "v"].index(shard_id)
+            elif isinstance(shard_id, tuple): idx = shard_id[0]
+            elif shard_id is None: idx = 0
+            else: idx = shard_id
+            assert levels[idx] == 27, (layer, shard_id, levels)
+            n = loaded_weight.shape[-1]
+            dst = param.data.narrow(2, hoff[idx], n)
+            assert dst.shape == loaded_weight.shape, (dst.shape, loaded_weight.shape)
+            dst.copy_(loaded_weight)
+        return load
+
     def process_weights_after_loading(self, layer):
-        if self.nlev != 27:
-            layer.tq_hi_t = layer.tq_lo
+        if not hasattr(layer, "tq_hi"):
+            layer.tq_hi_t = layer.tq_lo                          # unused placeholder argument for the op
         if _SP and getattr(layer, "tq_is_head", False) and _SPARSE[0] is None:
+            assert self.levels is None, "sparse draft head: one-level lm_head only"
             from .sparse import SparseHead, VOC
             assert layer.tq_key.shape[1] >= VOC, (layer.tq_key.shape, VOC)
             _SPARSE[0] = SparseHead(layer.tq_key, layer.tq_lo, getattr(layer, "tq_hi", None), self.nlev, *_SP)
@@ -280,7 +365,7 @@ class TritLinearMethod(LinearMethodBase):
 
     def apply(self, layer, x, bias=None):
         shp = x.shape; x2 = x.reshape(-1, shp[-1]).contiguous()
-        hi = layer.tq_hi if self.nlev == 27 else layer.tq_hi_t
+        hi = layer.tq_hi if hasattr(layer, "tq_hi") else layer.tq_hi_t
         if _DRAFT_N and _IN_DRAFT[0] and getattr(layer, "tq_is_head", False):
             _DRAFT_CALLS[0] += 1
             if _DRAFT_CALLS[0] <= 3:
@@ -289,7 +374,7 @@ class TritLinearMethod(LinearMethodBase):
             if _SPARSE[0] is not None:
                 y = _SPARSE[0].logits(x2, y[:, :_DRAFT_N])
         else:
-            y = torch.ops.vllm.tq_linear(x2, layer.tq_key, layer.tq_lo, hi, self.nlev)
+            y = torch.ops.vllm.tq_linear(x2, layer.tq_key, layer.tq_lo, hi, self.nlev, layer.tq_segs)
         if bias is not None: y = y + bias
         return y.reshape(*shp[:-1], y.shape[-1])
 
@@ -513,15 +598,15 @@ def _ple_classes():
         def create_weights(self, layer, input_size_per_partition, output_partition_sizes, input_size, output_size, params_dtype,
                            **extra_weight_attrs):
             # a 1-row buffer named "weight" (logged / device-checked by the model); NOT a parameter, so the loader expects no tensor
-            layer.register_buffer("weight", torch.zeros(1, RW.row_bytes(self.meta["nlev"]), dtype=torch.uint8), persistent=False)
+            layer.register_buffer("weight", torch.zeros(1, RW.row_bytes(self.meta["nlev"], self.meta.get("row_dim", 160)), dtype=torch.uint8), persistent=False)
 
         def embedding(self, layer, input_):
             raise RuntimeError("trit PLE rows are looked up through start_prefetch()")
 
         def dequantize(self, layer, embeddings, output_dtype):
             T = embeddings.shape[0]
-            rb = RW.row_bytes(self.meta["nlev"])
-            vals = RW.decode_rows(embeddings.reshape(T, -1, rb), self.meta["nlev"], output_dtype)
+            D = self.meta.get("row_dim", 160); rb = RW.row_bytes(self.meta["nlev"], D)
+            vals = RW.decode_rows(embeddings.reshape(T, -1, rb), self.meta["nlev"], output_dtype, D)
             return vals.reshape(T, -1)
 
     class RowsPLEEmbedding(Qwen4ExpPLEEmbedding):

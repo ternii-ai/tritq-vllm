@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Wai Chung
+# tritq-qwen38:0.4 = the published tritq-qwen38:0.3 image (by digest; vLLM 0.32.0 + vLLM PR #60068, see Dockerfile.qwen38-vllm032)
+# with the tritq-qwen38 0.4.0 plugin source in place of 0.3.0. 0.4.0 adds per-module trit levels and n-gram rows of any width that is a
+# multiple of 32 (needed by Qwen4-35B-A3B TR models); checkpoints without those fields load exactly as with 0.3 (gated on
+# Qwen3.8-Flash-Next TR2.57-G: identical greedy text and logprobs, same speed).
+# Build context: runtime/  ->  docker build -f docker/Dockerfile.qwen38-vllm032-0.4 -t tritq-qwen38:0.4 .
+FROM ghcr.io/ternii-ai/tritq-qwen38@sha256:573d553993a39a7ae1628296e02f9c59d407752eb8f394a1dd31bacec2556649
+RUN rm -rf /opt/tritq-qwen38/src /opt/tritq-qwen38/build /opt/tritq-qwen38/pyproject.toml /opt/tritq-qwen38/README.md
+COPY vllm/tritq-qwen38 /opt/tritq-qwen38
+RUN set -e; sha256sum -c /opt/tritq-qwen38/patches/APPLIED.sha256; \
+    pip install --no-deps --no-build-isolation --force-reinstall /opt/tritq-qwen38; \
+    python3 -c "import vllm, importlib.metadata as m; print(vllm.__version__, m.version('tritq-qwen38'), [e.name for e in m.entry_points(group='vllm.general_plugins')])"
+ENTRYPOINT ["vllm", "serve"]

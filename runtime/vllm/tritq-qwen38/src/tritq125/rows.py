@@ -1,24 +1,31 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Wai Chung
-"""Packed trit rows for the Qwen3.8 PLE n-gram table: one row = 160 weights = 5 groups of 32 (160 % 128 != 0),
-one fp16 key per group (max-anchored), codes q in [-L, L], L = (N-1)/2, N = 3 / 9 / 27 (1 / 2 / 3 trits).
-Same mixed-radix word as fmt.py (5 digits per word, digit 0 most significant): word w (0..31) carries the 5 values (group k, position w),
-k = 0..4, i.e. digit k of every word is group k.  x = ceil(v * 2^W / N^5), v = sum_k u_k N^(4-k), u = q + L; decode 5x: t *= N; u = t >> W; t &= mask.
-Row bytes: keys 5 x fp16 (10 B) | lo 32 words (uint8 for N=3, uint16 LE for N=9/27) | hi 32 x uint8 (N=27 only).
-  N=3: W=8  -> 42 B/row (2.1 b/w);  N=9: W=16 -> 74 B (3.7 b/w);  N=27: W=24 -> 106 B (5.3 b/w)."""
+"""Packed trit rows for the Qwen4Exp PLE n-gram table: one row = D weights (D % 32 == 0; Qwen3.8-Flash-Next 160, Qwen4-35B-A3B 128) =
+D/32 groups of 32, one fp16 key per group (max-anchored), codes q in [-L, L], L = (N-1)/2, N = 3 / 9 / 27 (1 / 2 / 3 trits).
+Mixed-radix words of 5 digits (digit 0 most significant), NWR = ceil(D / 5) words per row: value j of the row -> word j % NWR,
+digit j // NWR (for D = 160: word w carries the 5 values (group k, position w), the original layout). Unused digits (D < 5 * NWR) are 0.
+x = ceil(v * 2^W / N^5), v = sum_i u_i N^(4-i), u = q + L; decode 5x: t *= N; u = t >> W; t &= mask.
+Row bytes: keys (D/32) x fp16 | lo NWR words (uint8 for N=3, uint16 LE for N=9/27) | hi NWR x uint8 (N=27 only).
+  D=160: N=3 42 B, N=9 74 B, N=27 106 B per row.   D=128: N=3 34 B, N=9 60 B, N=27 86 B per row."""
 import torch
 
-GR, NGR, NWR, D = 32, 5, 32, 160
+GR = 32
 WBITS = {3: 8, 9: 16, 27: 24}
 
 
-def row_bytes(N):
+def _dims(D):
+    assert D % GR == 0, D
+    return D // GR, -(-D // 5)                                      # groups per row, words per row
+
+
+def row_bytes(N, D=160):
+    NGR, NWR = _dims(D)
     return 2 * NGR + (NWR if N == 3 else 2 * NWR) + (NWR if N == 27 else 0)
 
 
 def quant_rows(w, N):
-    """w [R, 160] (bf16/fp32) -> (q [R, 160] int32, s [R, 5] fp16) with g = 32 (key fp16, zero key -> 1)."""
-    L = (N - 1) // 2
+    """w [R, D] (bf16/fp32) -> (q [R, D] int32, s [R, D/32] fp16) with g = 32 (key fp16, zero key -> 1)."""
+    L = (N - 1) // 2; D = w.shape[-1]; NGR, _ = _dims(D)
     x = w.float().reshape(-1, NGR, GR)
     s = (x.abs().amax(-1) / L).half()
     sf = s.float(); sf = torch.where(sf == 0, torch.ones_like(sf), sf)
@@ -28,11 +35,13 @@ def quant_rows(w, N):
 
 
 def pack_rows(q, s, N):
-    """q [R, 160] int, s [R, 5] fp16 -> uint8 [R, row_bytes(N)]."""
-    W = WBITS[N]; L = (N - 1) // 2; R = q.shape[0]
-    u = (q.to(torch.int64) + L).reshape(R, NGR, GR)                 # [R, k, w]
+    """q [R, D] int, s [R, D/32] fp16 -> uint8 [R, row_bytes(N, D)]."""
+    W = WBITS[N]; L = (N - 1) // 2; R, D = q.shape; NGR, NWR = _dims(D)
+    u = torch.zeros(R, 5 * NWR, dtype=torch.int64, device=q.device)
+    u[:, :D] = q.to(torch.int64) + L
+    u = u.reshape(R, 5, NWR)                                        # [R, digit, word]
     v = torch.zeros(R, NWR, dtype=torch.int64, device=q.device)
-    for k in range(NGR): v = v * N + u[:, k, :]
+    for i in range(5): v = v * N + u[:, i, :]
     num = v << W; N5 = N ** 5
     x = num // N5 + (num % N5 != 0).to(torch.int64)
     assert int(x.max()) < (1 << W)
@@ -45,34 +54,34 @@ def pack_rows(q, s, N):
     return torch.cat(parts, 1).contiguous()
 
 
-def decode_rows(b, N, out_dtype=torch.bfloat16):
-    """b uint8 [..., row_bytes(N)] -> values [..., 160] = (q * key) in fp32, cast to out_dtype (graph-capturable torch ops)."""
-    W = WBITS[N]; L = (N - 1) // 2; mask = (1 << W) - 1
-    lead = b.shape[:-1]
-    key = b[..., : 2 * NGR].contiguous().view(torch.float16).float()                       # [..., 5]
+def _words(b, N, NGR, NWR):
     if N == 3:
-        x = b[..., 2 * NGR: 2 * NGR + NWR].to(torch.int32)
-    else:
-        x = b[..., 2 * NGR: 2 * NGR + 2 * NWR].contiguous().view(torch.int16).to(torch.int32) & 0xFFFF
-        if N == 27:
-            x = x | (b[..., 2 * NGR + 2 * NWR: 2 * NGR + 3 * NWR].to(torch.int32) << 16)
+        return b[..., 2 * NGR: 2 * NGR + NWR].to(torch.int32)
+    x = b[..., 2 * NGR: 2 * NGR + 2 * NWR].contiguous().view(torch.int16).to(torch.int32) & 0xFFFF
+    if N == 27:
+        x = x | (b[..., 2 * NGR + 2 * NWR: 2 * NGR + 3 * NWR].to(torch.int32) << 16)
+    return x
+
+
+def decode_rows(b, N, out_dtype=torch.bfloat16, D=160):
+    """b uint8 [..., row_bytes(N, D)] -> values [..., D] = (q * key) in fp32, cast to out_dtype (graph-capturable torch ops)."""
+    W = WBITS[N]; L = (N - 1) // 2; mask = (1 << W) - 1; NGR, NWR = _dims(D)
+    lead = b.shape[:-1]
+    key = b[..., : 2 * NGR].contiguous().view(torch.float16).float()                       # [..., NGR]
+    x = _words(b, N, NGR, NWR)
     digs = []
-    for _ in range(NGR):
+    for _ in range(5):
         x = x * N; digs.append(((x >> W) - L).float()); x = x & mask
-    q = torch.stack(digs, -2)                                                               # [..., 5, 32]
+    q = torch.stack(digs, -2).reshape(*lead, 5 * NWR)[..., :D].reshape(*lead, NGR, GR)    # value j = digit j // NWR of word j % NWR
     return (q * key[..., None]).reshape(*lead, D).to(out_dtype)
 
 
-def unpack_rows(b, N):
-    """exact inverse for the gates: -> (q [R, 160] int32, s [R, 5] fp16)."""
-    W = WBITS[N]; L = (N - 1) // 2; mask = (1 << W) - 1
+def unpack_rows(b, N, D=160):
+    """exact inverse for the gates: -> (q [R, D] int32, s [R, D/32] fp16)."""
+    W = WBITS[N]; L = (N - 1) // 2; mask = (1 << W) - 1; NGR, NWR = _dims(D)
     s = b[:, : 2 * NGR].contiguous().view(torch.float16)
-    if N == 3:
-        x = b[:, 2 * NGR: 2 * NGR + NWR].to(torch.int64)
-    else:
-        x = b[:, 2 * NGR: 2 * NGR + 2 * NWR].contiguous().view(torch.int16).to(torch.int64) & 0xFFFF
-        if N == 27: x = x | (b[:, 2 * NGR + 2 * NWR:].to(torch.int64) << 16)
+    x = _words(b, N, NGR, NWR).to(torch.int64)
     digs = []
-    for _ in range(NGR):
+    for _ in range(5):
         x = x * N; digs.append((x >> W) - L); x = x & mask
-    return torch.stack(digs, 1).reshape(b.shape[0], D).to(torch.int32), s
+    return torch.stack(digs, 1).reshape(b.shape[0], 5 * NWR)[:, :D].to(torch.int32), s

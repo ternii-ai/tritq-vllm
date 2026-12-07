@@ -1,9 +1,15 @@
-# tritq-qwen38: TR Quantisation plugin for Qwen3.8-Flash-Next TR models (vLLM 0.32.0)
+# tritq-qwen38: TR Quantisation plugin for Qwen4Exp TR models (Qwen3.8-Flash-Next, Qwen4-35B-A3B; vLLM 0.32.0)
 
-Adds the quantization method `"trit"` to vLLM 0.32.0 for Qwen3.8-Flash-Next (`Qwen4Exp`): packed k-trit weights, two-depth
+Adds the quantization method `"trit"` to vLLM 0.32.0 for the `Qwen4Exp` architecture (Qwen3.8-Flash-Next, Qwen4-35B-A3B): packed k-trit weights, two-depth
 (hot/cold) routed-expert sets, the n-gram (PLE) table read from a packed file through the page cache (with a parallel page
 read-ahead), 8-bit hyper-connections, a skinny-GEMM plan fill for short speculative verifies, v2 kernels (`tk2.py`), an FP8 MTP draft head and the
 all-language sparse draft head (`sparse.py`). `patches/` holds vLLM PR #60068 (confidence-stop draft depth), applied by the Docker image.
+
+**0.4.0 (Qwen4-35B-A3B):** per-module trit levels (`quantization_config.modules`: one level per module, or one per output
+partition of a fused module such as `self_attn.qkv_proj` = q / k / v / indexer; the kernels take column segments), n-gram rows of any
+width that is a multiple of 32 (`ngram.row_dim`; Qwen4-35B-A3B rows are 128 wide), and the packed n-gram row layout generalised to that
+width (byte-identical to 0.3 for 160-wide rows, checked). Checkpoints without `modules` / `row_dim` (Qwen3.8-Flash-Next TR2.57-G) load
+exactly as with 0.3.
 
 **Defaults since 2026-10-27 (release configuration), each with its off-switch:**
 
@@ -23,7 +29,7 @@ all-language sparse draft head (`sparse.py`). `patches/` holds vLLM PR #60068 (c
 - With the FP8 draft head, `--moe-backend triton` selects vLLM's Triton FP8 MoE backend for the draft head's routed experts.
 - `TQ_K_DEC` needs the in-kernel split-K reduce: `TRITQ_SPLITK_REDUCE=0` silently disables it. An empty `TQ_SPARSE=` falls through to
   the full draft head.
-- Use the Docker image tag `tritq-qwen38:0.3`; a `tritq-qwen38:0.2` image carries the old source.
+- Use the Docker image tag `tritq-qwen38:0.4` (Qwen4-35B-A3B needs 0.4; the Qwen3.8-Flash-Next results were measured on 0.3); a `tritq-qwen38:0.2` image carries the old source.
 
 See `../../README.md` for the quick start and `src/tritq125/__init__.py` for the options.
 
