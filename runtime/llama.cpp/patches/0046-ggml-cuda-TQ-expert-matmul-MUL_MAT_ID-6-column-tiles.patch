@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Wai Chung <351198037+ternii-ai@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 22:00:00 +0000
+Subject: [PATCH 46/46] ggml-cuda: TQ expert matmul (MUL_MAT_ID) - 6 column tiles
+ per CTA by default (GGML_CUDA_TQ_MM_ID_NT=6, was 1)
+
+The trit expert matmul gave each CTA one tile of 8 token columns, so an expert's weights were read again for every
+8 tokens routed to it. Six tiles per CTA (48 token columns) cuts those re-reads. Each output column is computed exactly
+as before, so the outputs do not change: full-logit gate (every prompt position and 16 greedy steps, prompts up to
+4k tokens) identical for the 35B TR2.25-G and the 180B TR2.31-G on a DGX Spark (GB10). Prompt reading on the Spark:
+35B pp2048 2,169 -> 3,699 tok/s (x1.71, ubatch 2048), 180B 891 -> 1,327 (x1.49); decode unchanged (one token per
+step does not use this path). GGML_CUDA_TQ_MM_ID_NT=1 restores the old behaviour.
+---
+ ggml/src/ggml-cuda/tq.cu | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-cuda/tq.cu b/ggml/src/ggml-cuda/tq.cu
+index 2b54a3f9e..61322658b 100644
+--- a/ggml/src/ggml-cuda/tq.cu
++++ b/ggml/src/ggml-cuda/tq.cu
+@@ -2697,7 +2697,7 @@ bool ggml_cuda_tq_mul_mat_mm(ggml_backend_cuda_context & ctx, const ggml_tensor
+         act.alloc(n_experts + 1);
+         tq_mt_active_experts<<<1, 256, 0, stream>>>(bounds.get(), act.get(), n_experts);
+         p_dst = ids_dst.get(); p_bounds = bounds.get(); p_act = act.get();
+-        static const int nt_id = tq_env("GGML_CUDA_TQ_MM_ID_NT", 1);
++        static const int nt_id = tq_env("GGML_CUDA_TQ_MM_ID_NT", 6);   // 6 tiles of 8 token columns per CTA (was 1); same outputs
+         NT = nt_id;
+         gy = (int) std::min<int64_t>(n_experts, ne12*n_used);
+         sy1 = dst->nb[1]/sizeof(float);
+-- 
+2.43.0

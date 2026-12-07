@@ -51,14 +51,16 @@ patches.
 | `0043` server: decode loop for greedy requests | with `LLAMA_DECLOOP` set, greedy requests on a one-slot server without drafting or with n-gram drafting only run on the loop; with an MTP draft model, the drafter's catch-up is queued before waiting for the target. Stops, wrong predictions and drafts discard the queued step, so the output and the memory left for the next request are those of the regular path | with 0040 |
 | `0044` common, ggml-metal: host bundle for the 180B in memory | three host-side switches, each timing only: `LLAMA_SAMPLER_FAST_GREEDY=1` (a sampler chain that can only return the first maximum takes it straight from the logits; not with `n_probs`, grammar or penalties), `GGML_METAL_SYNC_SPIN=1` (poll the last command buffer instead of sleeping, at most `GGML_METAL_SYNC_SPIN_US`, default 40,000 µs), `GGML_METAL_TRUST_SCHED=1` (reuse the pre-encoded command buffer of a scheduler-split graph without the whole-graph compare) | off; the 180B installer sets them at 128 GB and up |
 | `0045` llama: MoE expert cache, demand reads overlap the read-ahead | `LLAMA_MOE_SSD_OVERLAP=1`: the experts a token needs are read without waiting for the previous layer's read-ahead to finish; cache decisions unchanged | off; the 180B installer sets it below 48 GB |
+| `0046` ggml-cuda: expert mat-mat, 6 column tiles per block | `GGML_CUDA_TQ_MM_ID_NT`: 0011's tensor-core mat-mat for the MoE experts (MUL_MAT_ID) now gives each CUDA block 6 tiles of 8 token columns instead of 1, so an expert's weights are read once for every 48 tokens routed to it instead of every 8. Each output column is computed as before, so **outputs are bit-identical** to `GGML_CUDA_TQ_MM_ID_NT=1` (r11): full logits at every prompt position and 16 greedy steps, prompts up to 4k tokens, 35B TR2.25-G and Qwen3.8-Flash-Next (180B) TR2.31-G on a DGX Spark; the one difference seen, at one position of a 4k-token prompt on the 180B, changes from run to run with either setting. DGX Spark, llama-bench pp2048 at `-ub 2048`: 35B 2,169 -> 3,699, 180B 891 -> 1,327 tok/s; decode unchanged | 6; `GGML_CUDA_TQ_MM_ID_NT=1` gives r11's |
 
 ## Ready-built binaries
 
-No build needed: the [`llama.cpp-tr-b11721-r11` release](https://github.com/ternii-ai/tritq-vllm/releases/tag/llama.cpp-tr-b11721-r11) has this series
-(0001-0045 on `ff5a233`) built for **macOS arm64** (Apple silicon, macOS 13.3+, Metal; CPU code for M1 / M2-M3 / M4+ picked at run time) and
+No build needed: the [`llama.cpp-tr-b11721-r12` release](https://github.com/ternii-ai/tritq-vllm/releases/tag/llama.cpp-tr-b11721-r12) has this series
+(0001-0046 on `ff5a233`) built for **macOS arm64** (Apple silicon, macOS 13.3+, Metal; CPU code for M1 / M2-M3 / M4+ picked at run time) and
 **Linux arm64** (glibc 2.39+, e.g. Ubuntu 24.04 / DGX OS; CPU code for armv8.0 ... armv9.2 + SME picked at run time, plus CUDA for the
 DGX Spark, sm_121, which needs the CUDA 13 runtime; without it the CPU is used). There is no x86-64 archive: build from source with `apply.sh`.
-Earlier releases: [r10](https://github.com/ternii-ai/tritq-vllm/releases/tag/llama.cpp-tr-b11721-r10) (0001-0044, macOS and Linux arm64),
+Earlier releases: [r11](https://github.com/ternii-ai/tritq-vllm/releases/tag/llama.cpp-tr-b11721-r11) (0001-0045, macOS and Linux arm64),
+[r10](https://github.com/ternii-ai/tritq-vllm/releases/tag/llama.cpp-tr-b11721-r10) (0001-0044, macOS and Linux arm64),
 [r9](https://github.com/ternii-ai/tritq-vllm/releases/tag/llama.cpp-tr-b11721-r9) (0001-0027, macOS and Linux arm64),
 [r8](https://github.com/ternii-ai/tritq-vllm/releases/tag/llama.cpp-tr-b11721-r8) (0001-0026, macOS and Linux arm64),
 [r7](https://github.com/ternii-ai/tritq-vllm/releases/tag/llama.cpp-tr-b11721-r7) (0001-0022, macOS and Linux arm64),
@@ -153,7 +155,7 @@ in the request, or raise `max_tokens`. These switches are standard llama.cpp opt
   accuracy has not been measured: set `LLAMA_MOE_EXPERTS=0` to keep 10 experts there. `LLAMA_MOE_PRED=0 GGML_METAL_MOE_SPIN=0
   LLAMA_MOE_EXPERTS=0` gives 0004's behaviour back. Run Macs on 0007 under `caffeinate -ims` (or another power assertion): without it the
   base M5's GPU clocks down and decode is much slower.
-- **CUDA (0009, 0011-0016) has been built and tested on a DGX Spark (GB10, sm_121, CUDA 13.0) only.** There, with n-gram drafting on code
+- **CUDA (0009, 0011-0016, 0046) has been built and tested on a DGX Spark (GB10, sm_121, CUDA 13.0) only.** There, with n-gram drafting on code
   edits, the 35B is level with Q4_K_M since 0012 (149.9 vs 148.0 tok/s, 6 passes; 139.2 with 0011's mat-mat); on maths, chat and documents it is ahead. `GGML_CUDA_TQ_MM=0
   GGML_CUDA_TQ_MT=0` gives 0009's plain kernels back.
 - The fast CPU path (0005) is aarch64 only. x86 gets 0010's AVX2 dot product (exact, not repacked); its speed is not published here.
