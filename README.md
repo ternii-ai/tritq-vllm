@@ -81,6 +81,7 @@ at 3 trits); the comparisons above do not apply to it.
 |---|---|
 | [Ternii/Qwen3.6-35B-A3B-TR2.25-G](https://huggingface.co/Ternii/Qwen3.6-35B-A3B-TR2.25-G) | vLLM, `ghcr.io/ternii-ai/tritq-qwen36:0.2` |
 | [Ternii/Qwen3.6-35B-A3B-TR2.25-G-GGUF](https://huggingface.co/Ternii/Qwen3.6-35B-A3B-TR2.25-G-GGUF) | llama.cpp (Mac), 16 GB Macs and up (one-line setup: [`mac/qwen36-35b.sh`](mac/qwen36-35b.sh)) |
+| [Ternii/Qwen4-35B-A3B-TR2.53-G-GGUF](https://huggingface.co/Ternii/Qwen4-35B-A3B-TR2.53-G-GGUF) | llama.cpp (Mac, DGX Spark), 16 GB Macs and up (one-line setup: [`mac/qwen4-35b.sh`](mac/qwen4-35b.sh)) |
 | [Ternii/Qwen3.8-Flash-Next-TR2.57-G](https://huggingface.co/Ternii/Qwen3.8-Flash-Next-TR2.57-G) | vLLM, `ghcr.io/ternii-ai/tritq-qwen38:0.3` |
 | [Ternii/Qwen3.8-Flash-Next-TR3-G-GGUF](https://huggingface.co/Ternii/Qwen3.8-Flash-Next-TR3-G-GGUF) | llama.cpp (Mac), experimental |
 | [Ternii/Qwen3.8-Flash-Next-TR2.31-G-GGUF](https://huggingface.co/Ternii/Qwen3.8-Flash-Next-TR2.31-G-GGUF) | llama.cpp (Mac), **16 GB Macs** (one-line setup: [`mac/qwen38-16gb.sh`](mac/qwen38-16gb.sh)) |

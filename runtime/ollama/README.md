@@ -13,7 +13,9 @@ is Ollama v0.40.19 with four small patches, built on our llama.cpp-tr (Linux: r1
 curl -fsSL https://raw.githubusercontent.com/ternii-ai/tritq-vllm/main/mac/qwen36-35b.sh | TR_OLLAMA=1 bash
 # Mac, 180B (Apple silicon, macOS 14 or later, 16 GB or more; tested on a 16 GB MacBook Air and a 128 GB Mac): the 180B one-line installer in Ollama mode
 curl -fsSL https://raw.githubusercontent.com/ternii-ai/tritq-vllm/main/mac/qwen38-16gb.sh | TR_OLLAMA=1 bash
-# DGX Spark (Linux arm64 + CUDA): TR_MODEL=35b, gk or 180b
+# Mac, Qwen4-35B-A3B TR2.53-G (Apple silicon, macOS 14 or later, 16 GB or more)
+curl -fsSL https://raw.githubusercontent.com/ternii-ai/tritq-vllm/main/mac/qwen4-35b.sh | TR_OLLAMA=1 bash
+# DGX Spark (Linux arm64 + CUDA): TR_MODEL=35b, gk, 180b or qwen4
 curl -fsSL https://raw.githubusercontent.com/ternii-ai/tritq-vllm/main/linux/ollama-tr-spark.sh | TR_MODEL=35b bash
 ```
 
@@ -35,6 +37,11 @@ runs on the GPU with the experts read from the SSD behind a cache. Checked on a 
   in 3 of 4 runs, where the llama-server installer added none.
 - **180B:** 49/49 layers on the GPU. It reads long prompts a little slower than the llama-server installer, and it uses about
   1.4 GB of swap that the llama-server installer does not.
+
+**Qwen4-35B-A3B TR2.53-G** (`mac/qwen4-35b.sh`, experts on the SSD below 32 GB; `TR_MODEL=qwen4` on the DGX Spark): ollama-tr gave the same
+answers as llama.cpp-tr r12 with the same settings, 16 of 16 greedy prompts in each check: DGX Spark (Linux r12 build) with and without
+n-gram drafting; 128 GB M5 Max (macOS r10.1 build) in memory, with n-gram drafting, and with the 16 GB expert-cache settings; and on a 16 GB
+MacBook Air the installer in Ollama mode against the llama-server installer (twice each, 36.9-37.1 vs 36.7-36.8 tokens/s, 41/41 layers on the GPU).
 
 On a 128 GB Mac the 180B Ollama mode gave the same answers as the llama-server installer (28/28) and decoded about 2 % slower
 (the host speed-ups are not used under ollama-tr). The 48–63 GB and 64–127 GB settings were checked by running them on that

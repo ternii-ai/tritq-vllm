@@ -4,12 +4,13 @@
 # with a TR model on a DGX Spark or another Linux arm64 machine with an NVIDIA GPU and the CUDA 13 driver:
 #   curl -fsSL https://raw.githubusercontent.com/ternii-ai/tritq-vllm/main/linux/ollama-tr-spark.sh | TR_MODEL=35b bash
 # TR_MODEL: 35b (Qwen3.6-35B-A3B TR2.25-G, 17.6 GB with its MTP head; default), gk (Qwen3.6-35B-A3B TR2.27-GK, 16.6 GB),
-#   180b (Qwen3.8-Flash-Next TR2.31-G, 92.5 GB on disk with its MTP head, a 78 GB download; needs about 100 GB of memory: DGX Spark).
+#   180b (Qwen3.8-Flash-Next TR2.31-G, 92.5 GB on disk with its MTP head, a 78 GB download; needs about 100 GB of memory: DGX Spark),
+#   qwen4 (Qwen4-35B-A3B TR2.53-G, 30.9 GB, of which 14 GB is the n-gram embedding table; no MTP head).
 # Downloads ollama-tr and the model into ~/ollama-tr (or TR_DIR), checks every file's SHA-256, starts ollama-tr serve (the Ollama API on
 # port 11435, or TR_PORT, beside any normal Ollama install), creates the model and prints how to chat with it. Run the same line again to
 # restart; finished downloads are kept. Nothing is installed system-wide and nothing is sent anywhere (ollama-tr runs with
 # OLLAMA_NO_CLOUD=1 and keeps its own files in ~/.ollama-tr and this folder; a normal Ollama install is not touched).
-# Options: TR_DIR, TR_PORT, TR_CTX (context window; default 4096 for the 35B, 32768 for the 180B), TR_NGRAM=0 (no n-gram drafting),
+# Options: TR_DIR, TR_PORT, TR_CTX (context window; default 4096 for the 35B models, 32768 for the 180B), TR_NGRAM=0 (no n-gram drafting),
 # TR_MTP=0 (no MTP drafting; skips the head's download), TR_NO_START=1 (download only), TR_PACKED=0 (180b: download the 90 GB of plain
 # GGUF files instead of the 75 GB packed download; the files end up the same either way).
 set -euo pipefail
@@ -43,7 +44,12 @@ Qwen3.8-Flash-Next-TR2.31-G-00007-of-00008.gguf 9687572416 29236756f165e5159f244
 Qwen3.8-Flash-Next-TR2.31-G-00008-of-00008.gguf 3791556448 84a0cdc9a06010aedacd2801c1183e65ac128e85d10e09623ef31f577e0290bf
 "
   MTP=Qwen3.8-Flash-Next-TR2.31-G-MTP-Q4_K_M.gguf; MTP_LINE="$MTP 2701776192 d37fb5f2086f7dce3ebf17faffd17feb08846c0acc7f030660fc105b8ab07d94";;
-*) printf 'TR_MODEL must be 35b, gk or 180b\n' >&2; exit 1;;
+qwen4) HF=https://huggingface.co/Ternii/Qwen4-35B-A3B-TR2.53-G-GGUF/resolve/main; NAME=olm-qwen4-35b-a3b-tr2.53-g; CTX=${TR_CTX:-4096}; NB=""
+  FROM="./Qwen4-35B-A3B-TR2.53-G.gguf"
+  FILES="Qwen4-35B-A3B-TR2.53-G.gguf 30940458464 7be0ecdb01f4913036dcc44e976613205988dfaf7ea47f5a98d7b6c8b999eab9
+"
+  MTP=""; MTP_LINE="";;
+*) printf 'TR_MODEL must be 35b, gk, 180b or qwen4\n' >&2; exit 1;;
 esac
 [ "${TR_MTP:-1}" = 0 ] && MTP=""
 # Smaller download (180b): the eight GGUF files are also published packed, losslessly (75 GB instead of 90 GB). A small tool, tr-expand
