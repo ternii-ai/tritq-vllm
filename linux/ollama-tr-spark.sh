@@ -17,9 +17,9 @@ set -euo pipefail
 DIR=${TR_DIR:-$HOME/ollama-tr}
 PORT=${TR_PORT:-11435}
 WHICH=${TR_MODEL:-35b}
-OT_REL=ollama-tr-0.40.19-r10.1
+OT_REL=ollama-tr-0.40.19-r12
 OT_URL=https://github.com/ternii-ai/tritq-vllm/releases/download/$OT_REL/ollama-tr-linux-arm64.tar.gz
-OT_SHA=8bf2fcb51ef7eef1d398c606279db9b83772a8850ab4a227638ea1be5000d068
+OT_SHA=95c4983dc0e226345f59071c3a57938f932afb15f17b8bd0bb8b4ed9df443ca4
 case "$WHICH" in
 35b) HF=https://huggingface.co/Ternii/Qwen3.6-35B-A3B-TR2.25-G-GGUF/resolve/main; NAME=olm-qwen3.6-35b-a3b-tr2.25-g; CTX=${TR_CTX:-4096}; NB=""
   FROM="./Qwen3.6-35B-A3B-TR2.25-G.gguf"

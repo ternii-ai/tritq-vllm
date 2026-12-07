@@ -9,7 +9,8 @@ github.com/ternii-ai/tritq-vllm, MIT, Copyright 2026 Wai Chung; LICENSE-TR):
   0004 keeps its key, history, settings and caches in ~/.ollama-tr instead of ~/.ollama,
   so it can run beside a normal Ollama install without touching it.
 Its model server (lib/ollama/llama-server) is built from llama.cpp (github.com/ggml-org/llama.cpp, MIT, Copyright (c) 2023-2026
-The ggml authors; LICENSE-llama.cpp) with the llama.cpp-tr r10 patch series 0001-0044 (MIT, LICENSE-TR); the third-party code it
+The ggml authors; LICENSE-llama.cpp) with the llama.cpp-tr patch series (MIT, LICENSE-TR): r12 (0001-0046) in the Linux archive,
+r10 (0001-0044) in the macOS archive; the third-party code it
 embeds is listed in lib/ollama/LLAMA_CPP_VENDORS_LICENSE and lib/ollama/CPP_HTTPLIB_LICENSE.
 The Linux archive also contains the NVIDIA CUDA runtime and cuBLAS libraries (lib/ollama/cuda_v13), redistributed under the
 NVIDIA CUDA Toolkit End User License Agreement, as in Ollama's own Linux releases.

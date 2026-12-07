@@ -3,7 +3,7 @@
 **ollama-tr is an unofficial build of [Ollama](https://github.com/ollama/ollama). It is not made, endorsed or supported by Ollama.**
 
 Stock Ollama cannot load the TR Quantisation GGUF files, because its llama.cpp has no TQ9_128 / TQ27_128 / TQ81_128 types. ollama-tr
-is Ollama v0.40.19 with four small patches, built on our llama.cpp-tr (r10). It speaks the same API, so apps that work with Ollama
+is Ollama v0.40.19 with four small patches, built on our llama.cpp-tr (Linux: r12; macOS: r10). It speaks the same API, so apps that work with Ollama
 (Open WebUI and others) also work with it.
 
 ## Install
@@ -43,8 +43,9 @@ they have not been run on a real 48 or 64 GB Mac, where less free memory is left
 
 To set it up by hand:
 
-1. Download `ollama-tr-macos-arm64.tar.gz` or `ollama-tr-linux-arm64.tar.gz` from the
-   [release](https://github.com/ternii-ai/tritq-vllm/releases/tag/ollama-tr-0.40.19-r10.1).
+1. Download `ollama-tr-linux-arm64.tar.gz` from the
+   [r12 release](https://github.com/ternii-ai/tritq-vllm/releases/tag/ollama-tr-0.40.19-r12), or
+   `ollama-tr-macos-arm64.tar.gz` from the [r10.1 release](https://github.com/ternii-ai/tritq-vllm/releases/tag/ollama-tr-0.40.19-r10.1).
 2. Put a Modelfile from `modelfiles/` next to the model files from Hugging Face. For the 180B on a Mac below 128 GB, or the 35B
    below 24 GB, start `ollama-tr serve` with the expert-cache environment (for the 180B also the predictor path) that `mac/qwen38-16gb.sh` or `mac/qwen36-35b.sh` sets
    (its `TR_OLLAMA` path); without it the model does not fit.
@@ -79,6 +80,18 @@ To set it up by hand:
     moves file paths.
   - DGX Spark, this release, in a shorter re-check: 31/32. The one difference is the 180B + MTP document-summary prompt. Its wording
     also changes between runs of the unchanged r10 reference server.
+- **Linux build r12 (DGX Spark): faster prompt reading, same replies.** `ollama-tr-0.40.19-r12` is built on llama.cpp-tr r12, whose CUDA
+  expert mat-mat reads each expert's weights once per 48 prompt tokens instead of 8. Replies against r10.1, greedy, the same 5 settings
+  × 16 prompts: 79 of 80 identical; the 80th, the 180B + MTP document prompt, also gave r12's wording in one of two more r10.1 runs.
+  Prompt reading through the Ollama API (2,767-token prompt, no drafting, median of 6 per build, r10.1 and r12 interleaved):
+
+| Model | num_batch | r10.1 | r12 |
+|---|---|---|---|
+| Qwen3.6-35B-A3B TR2.25-G | 512 (Ollama's default; the Spark installer) | 2,156 tok/s | 2,838 tok/s (x1.32) |
+| Qwen3.6-35B-A3B TR2.27-GK | 512 | 2,164 tok/s | 2,876 tok/s (x1.33) |
+| Qwen3.8-Flash-Next (180B) TR2.31-G | 1024 (the Spark installer) | 896 tok/s | 1,116 tok/s (x1.25) |
+| Qwen3.8-Flash-Next (180B) TR2.31-G | 2048 (the Modelfile without MTP) | 922 tok/s | 1,196 tok/s (x1.30) |
+
 - **Drafting speed-up on a DGX Spark** (16 prompts, 4 passes, total tokens over total time). This was measured on the r9-based
   ollama-tr build; r10 changes nothing on this path on CUDA, and it was not re-timed on r10.
 
@@ -105,14 +118,14 @@ To set it up by hand:
 - **Quantization label:** `ollama show` reports the TR name (e.g. TR2.25-G) only for models created with ollama-tr from files whose name
   contains it. Otherwise it shows "TR".
 - **Not used under ollama-tr:** the r10 decode loop and host speed-ups (`TR_FAST`), which have not been checked there, and the r11
-  expert-cache read overlap (`LLAMA_MOE_SSD_OVERLAP`): ollama-tr is built on r10, so it ignores that setting.
+  expert-cache read overlap (`LLAMA_MOE_SSD_OVERLAP`): the macOS build is on r10, so it ignores that setting.
 
 ## Build
 
 `release/build_macos_arm64.sh` and `release/build_linux_arm64.sh` build the archives with `OLLAMA_LLAMA_CPP_SOURCE`. The inputs are:
 
 - Ollama v0.40.19 (8ae8acb81afba9c3c67adf08190964eb7d1207ef) + `patches/0001-0004`;
-- the llama.cpp-tr r10 tree (daa0c72c, made by `runtime/llama.cpp/apply.sh`).
+- the llama.cpp-tr tree made by `runtime/llama.cpp/apply.sh`: r12 (2989c3e8) for Linux, r10 (daa0c72c) for macOS.
 
 The Mac build targets macOS 14.0 for every binary and checks it.
 
