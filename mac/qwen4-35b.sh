@@ -10,6 +10,7 @@
 # Options (environment variables): TR_DIR (install folder), TR_PORT (default 8080), TR_CACHE_MIB (expert cache below 32 GB, default 8400),
 # TR_CTX (context window, default 4096), TR_THINK=1 (let the model think before answering; slower), TR_NO_START=1 (download only),
 # TR_NGRAM=0 (turn off n-gram drafting, which is on by default: it speeds up answers that repeat text from the prompt, such as code edits).
+# TR_SSD=1 (32 GB and up: use the expert cache anyway, keeping the experts on the SSD; uses about 13 GB instead of about 17 GB, and decodes slower).
 # TR_OLLAMA=1 (macOS 14 or later: serve the model with ollama-tr, an unofficial build of Ollama that runs the
 # TR models, instead of llama-server: the Ollama API on port 11435 (or TR_PORT), beside any normal Ollama install, which it does not touch;
 # same drafting and expert-cache settings; no web page is opened).
@@ -134,10 +135,10 @@ RS=(--reasoning off); [ -n "${TR_THINK:-}" ] && RS=()
 # n-gram drafting: guesses the next tokens from text already in the conversation and has the model check them in one batch
 # (it changes outputs slightly; it helps answers that repeat the prompt, such as code edits, and does nothing for new text)
 NG=(); [ "${TR_NGRAM:-1}" != 0 ] && NG=(--spec-type ngram-mod)
-if [ "$RAM_GB" -lt 32 ]; then
-  # below 32 GB the model does not fit the GPU's default memory budget: the experts stay on the SSD behind a cache
+if [ "$RAM_GB" -lt 32 ] || [ "${TR_SSD:-0}" = 1 ]; then
+  # below 32 GB the model does not fit the GPU's default memory budget, so the experts stay on the SSD behind a cache (TR_SSD=1 forces this)
   MOE=(LLAMA_MOE_SSD=1 LLAMA_MOE_CACHE_MIB="$CACHE" LLAMA_MOE_CACHE_MAX_BATCH=512 LLAMA_MOE_ASYNC=1 GGML_SCHED_COPY_CB_FIRST=1)
-  say "Starting the model with the experts on the SSD ($RAM_GB GB Mac). Close other large apps first: it uses about 13 GB."
+  say "Starting the model with the experts on the SSD ($RAM_GB GB Mac${TR_SSD:+, TR_SSD=$TR_SSD}). Close other large apps first: it uses about 13 GB."
 else
   MOE=()
   say "Starting the model fully in memory ($RAM_GB GB Mac)."
