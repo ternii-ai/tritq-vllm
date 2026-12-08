@@ -70,7 +70,17 @@ _K_TILES = {(2560, 16384): [(16, (256, 4, 2)), (64, (128, 8, 3))],          # GD
             (6144, 2560): [(16, None), (32, (64, 4, 3)), (64, (128, 8, 3))],  # GDN out_proj / attn o_proj
             (2560, 1280): [(32, (64, 4, 3)), (64, (128, 8, 3))],              # shared gate_up
             (640, 2560): [(32, (64, 4, 3)), (64, (64, 4, 2))],                # shared down
-            (2560, 248320): [(64, (128, 4, 3))]}                              # lm_head (verify; the draft slice is lever1's kernel)
+            (2560, 248320): [(64, (128, 4, 3))],                              # lm_head (verify; the draft slice is lever1's kernel)
+            (512, 2048): [(8, (64, 4, 3)), (16, (64, 4, 3)), (32, (64, 4, 2)), (64, (64, 4, 2)), (4096, (128, 4, 1))], # shared down (Qwen4-35B-A3B)
+            (2048, 1024): [(8, None), (16, (32, 4, 2)), (32, (64, 4, 3)), (64, (64, 4, 2)), (4096, (128, 4, 2))], # shared gate_up (Qwen4-35B-A3B)
+            (2048, 9856): [(8, (64, 4, 2)), (16, (128, 2, 2)), (32, (128, 4, 2)), (64, (128, 4, 2)), (4096, (256, 8, 2))], # QSA q/k/v/indexer (Qwen4-35B-A3B)
+            (2048, 10240): [(8, (64, 4, 2)), (16, (64, 4, 3)), (32, (128, 4, 2)), (64, (256, 8, 2)), (4096, (256, 8, 2))], # PLE kv_proj (Qwen4-35B-A3B)
+            (2048, 12288): [(8, (128, 2, 2)), (16, (128, 2, 2)), (32, (128, 4, 2)), (64, (256, 8, 2)), (4096, (128, 4, 2))], # GDN in_proj_qkvz (Qwen4-35B-A3B)
+            (2048, 248320): [(8, (256, 4, 2)), (16, (256, 4, 2)), (32, (256, 8, 2)), (64, (128, 4, 2))], # lm_head (Qwen4-35B-A3B)
+            (4096, 2048): [(8, (128, 4, 2)), (16, (128, 4, 2)), (32, (128, 4, 2)), (64, (128, 4, 2)), (4096, (128, 4, 2))], # GDN out_proj / attn o_proj (Qwen4-35B-A3B)
+            }
+# Qwen4-35B-A3B rows (12-08): per-band winners of a bit-exactness-checked sweep (BLOCK_N 32-256, warps 2/4/8, stages 1-4; 0 mismatches in 8,640
+# candidate runs); bands up to 4,096 rows (prefill) keep today's split-K choice and its in-kernel reduction. Also used by 1-2 level segments.
 _K_ATTN_QKV = [(16, (256, 4, 2)), (64, (128, 8, 3))]                          # attn qkv (2560 -> N_qkv), N read from the weight
 _K_SEEN = set()
 
@@ -99,16 +109,20 @@ _DRAFT_CALLS = [0]
 
 
 def _tq_linear_op(x: torch.Tensor, key: torch.Tensor, lo: torch.Tensor, hi: torch.Tensor, nlev: int, segs: list[int]) -> torch.Tensor:
-    """segs: [] = one container nlev; else flat (col0, ncol, nlev, hcol0) * n for a fused module with per-part levels (kern / glue
-    segment path; the v2 tiles are used for single-container modules only)."""
+    """segs: [] = one container nlev; else flat (col0, ncol, nlev, hcol0) * n for a fused module with per-part levels. A shape with a v2
+    tile (_K_TILES) runs tk2.tq_linear2, also with 1-2 level segments (same split-K, group ranges and reductions as glue.tq_linear_rk:
+    bit-identical); other shapes and > 2 segments run glue / kern as before."""
     lin = glue.tq_linear_rk if _L2 else kern.tq_linear              # TQ_L2: split-K reduced inside the kernel (bit-identical)
-    if segs:
-        sg = [tuple(segs[i: i + 4]) for i in range(0, len(segs), 4)]
-        return lin(x, key, lo, hi if any(t[2] == 27 for t in sg) else None, 0, segs=sg)
-    if _K_DEC and _L2:
+    sg = [tuple(segs[i: i + 4]) for i in range(0, len(segs), 4)] if segs else None
+    if _K_DEC and _L2 and (sg is None or len(sg) <= 2):
         use, t = _k_tile(key.shape[0] * 128, key.shape[1], x.shape[0])
-        if use:
-            return tk2.tq_linear2(x, key, lo, hi if nlev == 27 else None, nlev, bn=t[0], warps=t[1], stages=t[2], dec=1, pdl=_K_PDL)
+        if use and (sg is None or len(sg) == 1 or sg[1][0] % t[0] == 0):
+            if sg is None:
+                return tk2.tq_linear2(x, key, lo, hi if nlev == 27 else None, nlev, bn=t[0], warps=t[1], stages=t[2], dec=1, pdl=_K_PDL)
+            return tk2.tq_linear2(x, key, lo, hi if any(v[2] == 27 for v in sg) else None, 0, segs=sg, bn=t[0], warps=t[1], stages=t[2],
+                                  dec=1, pdl=_K_PDL)
+    if sg:
+        return lin(x, key, lo, hi if any(v[2] == 27 for v in sg) else None, 0, segs=sg)
     return lin(x, key, lo, hi if nlev == 27 else None, nlev)
 
 

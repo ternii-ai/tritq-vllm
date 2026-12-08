@@ -44,18 +44,23 @@ docker run --rm --gpus all --ipc=host --network host --ulimit memlock=-1 \
   `"num_speculative_tokens":3` (plain Model Runner V2).
 - Draft head: `-e TRITQ_DRAFT_HEAD=english` for English/code-only traffic; `full` for the full-vocabulary head.
 
-## DGX Spark, Qwen4-35B-A3B TR2.53-G (vLLM 0.32.0, image 0.4)
+## DGX Spark, Qwen4-35B-A3B TR2.53-G (vLLM 0.32.0, image 0.4.1)
 
 ```bash
-docker pull ghcr.io/ternii-ai/tritq-qwen38:0.4 && docker tag ghcr.io/ternii-ai/tritq-qwen38:0.4 tritq-qwen38:0.4
-# or build it yourself from this folder: docker build -f docker/Dockerfile.qwen38-vllm032-0.4 -t tritq-qwen38:0.4 .
+docker pull ghcr.io/ternii-ai/tritq-qwen38:0.4.1 && docker tag ghcr.io/ternii-ai/tritq-qwen38:0.4.1 tritq-qwen38:0.4.1
+# or build it yourself from this folder: docker build -f docker/Dockerfile.qwen38-vllm032-0.4.1 -t tritq-qwen38:0.4.1 .
 docker run --rm --gpus all --ipc=host --network host --ulimit memlock=-1 --shm-size 16g \
   -v $HOME/.cache/huggingface:/root/.cache/huggingface \
-  tritq-qwen38:0.4 Ternii/Qwen4-35B-A3B-TR2.53-G --served-model-name qwen4-tr \
+  tritq-qwen38:0.4.1 Ternii/Qwen4-35B-A3B-TR2.53-G --served-model-name qwen4-tr \
   --max-model-len 16384 --max-num-seqs 8 --gpu-memory-utilization 0.6 --language-model-only --moe-backend triton \
   --speculative-config '{"method":"mtp","num_speculative_tokens":6,"draft_confidence_threshold":0.7,"draft_confidence_fallback_depth":3}'
 ```
 
+- `tritq-qwen38:0.4.1` (digest `sha256:1cf9d547a014e868814ccac96debbba9e5fc57078f369f66b7020c336ce2f5ac`) = the 0.4 image with plugin 0.4.1
+  (v2 dense-kernel tiles for the Qwen4-35B-A3B shapes). Same greedy text, tokens and top-5 log-probabilities as 0.4 on Qwen4-35B-A3B
+  TR2.53-G and on Qwen3.8-Flash-Next TR2.57-G (40 of 40 benchmark prompts each). Prompt processing at 2,048 tokens about 11 % faster
+  (0.4.1 vs 0.4: 3,144 vs 2,835 and 3,092 vs 2,788 tok/s, two server pairs, llama-benchy, 3 runs each); decode at one user unchanged
+  (104.5 vs 105.0 and 107.6 vs 107.0 tok/s, community-harness median). One DGX Spark.
 - `tritq-qwen38:0.4` (digest `sha256:10906dfdabd2e5ca7000907a1f5e3456b6ea7049ef3a3b04fe08151fca84cebe`) = the 0.3 image with plugin 0.4.0 (per-module trit levels, 128-wide n-gram rows). On Qwen3.8-Flash-Next TR2.57-G it
   gives the same greedy text and log-probabilities as 0.3 (40 of 40 benchmark prompts) at the same speed.
 - Same plugin defaults as below (confidence stop, sparse draft head, FP8 draft head, 8-bit hyper-connections, n-gram read-ahead).

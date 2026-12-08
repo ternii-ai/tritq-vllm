@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Wai Chung
+# tritq-qwen38:0.4.1 = the published tritq-qwen38:0.4 image (by digest) with the tritq-qwen38 0.4.1 plugin source in place of 0.4.0.
+# 0.4.1 adds v2 dense-kernel tiles for the Qwen4-35B-A3B shapes (also used by modules with 1-2 trit-level segments); the tiles were
+# chosen from a sweep in which every candidate was checked bit-identical to the 0.4.0 path. Gated: identical greedy text, tokens and
+# top-5 log-probabilities to 0.4 on Qwen4-35B-A3B TR2.53-G and Qwen3.8-Flash-Next TR2.57-G (40 of 40 benchmark prompts each).
+# Build context: runtime/  ->  docker build -f docker/Dockerfile.qwen38-vllm032-0.4.1 -t tritq-qwen38:0.4.1 .
+FROM ghcr.io/ternii-ai/tritq-qwen38@sha256:10906dfdabd2e5ca7000907a1f5e3456b6ea7049ef3a3b04fe08151fca84cebe
+RUN rm -rf /opt/tritq-qwen38/src /opt/tritq-qwen38/build /opt/tritq-qwen38/pyproject.toml /opt/tritq-qwen38/README.md
+COPY vllm/tritq-qwen38 /opt/tritq-qwen38
+RUN set -e; sha256sum -c /opt/tritq-qwen38/patches/APPLIED.sha256; \
+    pip install --no-deps --no-build-isolation --force-reinstall /opt/tritq-qwen38; \
+    python3 -c "import vllm, importlib.metadata as m; print(vllm.__version__, m.version('tritq-qwen38'), [e.name for e in m.entry_points(group='vllm.general_plugins')])"
+ENTRYPOINT ["vllm", "serve"]

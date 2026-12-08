@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tritq-qwen38"
-version = "0.4.0"
+version = "0.4.1"
 description = "TR Quantisation: vLLM plugin with the packed k-trit ('trit') quantization method, hot/cold experts and a disk-backed n-gram table for Qwen3.8-Flash-Next and Qwen4-35B-A3B TR models (per-module trit levels)"
 readme = "README.md"
 license = { text = "Apache-2.0" }

@@ -29,7 +29,7 @@ exactly as with 0.3.
 - With the FP8 draft head, `--moe-backend triton` selects vLLM's Triton FP8 MoE backend for the draft head's routed experts.
 - `TQ_K_DEC` needs the in-kernel split-K reduce: `TRITQ_SPLITK_REDUCE=0` silently disables it. An empty `TQ_SPARSE=` falls through to
   the full draft head.
-- Use the Docker image tag `tritq-qwen38:0.4` (Qwen4-35B-A3B needs 0.4; the Qwen3.8-Flash-Next results were measured on 0.3); a `tritq-qwen38:0.2` image carries the old source.
+- Use the Docker image tag `tritq-qwen38:0.4.1` (Qwen4-35B-A3B needs 0.4 or later; 0.4.1 = 0.4 with v2 dense-kernel tiles for the Qwen4-35B-A3B shapes, same output as 0.4 on both models; the Qwen3.8-Flash-Next results were measured on 0.3); a `tritq-qwen38:0.2` image carries the old source.
 
 See `../../README.md` for the quick start and `src/tritq125/__init__.py` for the options.
 
